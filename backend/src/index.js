@@ -9,6 +9,7 @@ const {
 } = require('./orderStore');
 const { initItemsTable, restoreStockForItems } = require('./itemStore');
 const { initSettingsTable } = require('./settingsStore');
+const { initDevicesTable } = require('./deviceStore');
 const { initActivityTable, logActivity } = require('./activityLog');
 const { initWeatherTable, refreshWeather } = require('./weather');
 const { createRefund } = require('./square');
@@ -118,6 +119,7 @@ const PORT = process.env.PORT || 3000;
 async function start() {
   await initDB();
   await initSettingsTable();
+  await initDevicesTable();
   await initItemsTable();
   await initActivityTable();
   await initWeatherTable();
