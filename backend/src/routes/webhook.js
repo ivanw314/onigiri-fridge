@@ -5,7 +5,7 @@ const {
   getOrder, updateOrder, isDuplicateEvent, claimPendingOrderForPayment, claimUnpaidOrderForLateRefund,
 } = require('../orderStore');
 const { decrementStockForItems, restoreStockForItems } = require('../itemStore');
-const { getSquareOrder, createRefund } = require('../square');
+const { getSquareOrder, createRefund, webhookConfig } = require('../square');
 const { publishUnlock } = require('../mqttClient');
 const { logActivity } = require('../activityLog');
 
@@ -14,26 +14,36 @@ const router = Router();
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // POST /webhooks/square
-// Square calls this after every payment state change.
+// POST /webhooks/square-sandbox
+// Square calls these after every payment state change: the first for real
+// payments, the second (a separate subscription under Sandbox in the Square
+// Developer Dashboard, with its own signature key) for orders placed in test
+// mode. The sandbox one keeps working after test mode ends, so a late test
+// payment is still recorded and refunded.
 // We only act on payment.updated with status=COMPLETED.
-router.post('/square', async (req, res) => {
-  // 1. Acknowledge Square immediately (Square retries if it doesn't get 200 fast)
-  res.sendStatus(200);
+router.post('/square',         squareWebhook(false));
+router.post('/square-sandbox', squareWebhook(true));
 
-  try {
-    await handleSquareWebhook(req);
-  } catch (err) {
-    // This webhook fires for every payment on the Square account/location,
-    // not just ones from our checkout flow (POS sales, Square's "send test
-    // webhook" feature, etc.) — anything unexpected here must be logged and
-    // dropped, never thrown, or one bad event takes the whole server down.
-    console.error('[WEBHOOK] Unhandled error processing event:', err.message);
-  }
-});
+function squareWebhook(sandbox) {
+  return async (req, res) => {
+    // 1. Acknowledge Square immediately (Square retries if it doesn't get 200 fast)
+    res.sendStatus(200);
 
-async function handleSquareWebhook(req) {
+    try {
+      await handleSquareWebhook(req, sandbox);
+    } catch (err) {
+      // This webhook fires for every payment on the Square account/location,
+      // not just ones from our checkout flow (POS sales, Square's "send test
+      // webhook" feature, etc.) — anything unexpected here must be logged and
+      // dropped, never thrown, or one bad event takes the whole server down.
+      console.error('[WEBHOOK] Unhandled error processing event:', err.message);
+    }
+  };
+}
+
+async function handleSquareWebhook(req, sandbox) {
   // 2. Verify the HMAC signature — must happen before any business logic
-  if (!verifySquareSignature(req)) {
+  if (!verifySquareSignature(req, webhookConfig(sandbox))) {
     console.warn('[WEBHOOK] Signature verification failed — ignoring');
     return;
   }
@@ -71,7 +81,7 @@ async function handleSquareWebhook(req) {
 
   if (!order_id && payment.order_id) {
     try {
-      const squareOrder = await getSquareOrder(payment.order_id);
+      const squareOrder = await getSquareOrder(payment.order_id, sandbox);
       order_id = squareOrder.reference_id;
     } catch (err) {
       console.error('[WEBHOOK] Failed to fetch Square order:', err.message);
@@ -103,6 +113,18 @@ async function handleSquareWebhook(req) {
     return;
   }
 
+  // A sandbox payment can never pay for a real order, nor a real payment for
+  // a test one. Checked before anything is written, so a mismatched payment
+  // can't claim the order, be recorded on it, or set off a refund.
+  if (order.sandbox !== sandbox) {
+    console.warn(`[WEBHOOK] ${sandbox ? 'Sandbox' : 'Live'} payment ${payment.id} for ${order.sandbox ? 'test' : 'live'} order ${order_id} — ignoring`);
+    await logActivity({
+      order_id, device_id: order.device_id, source: 'square', event: 'webhook_mode_mismatch',
+      detail: { payment_id: payment.id, sandbox },
+    });
+    return;
+  }
+
   // Use the amount Square actually charged (includes tax) rather than
   // re-summing order_items, which is pre-tax and would short-refund.
   const amount_cents = payment.amount_money?.amount ?? order.items.reduce((sum, it) => sum + it.quantity * it.unit_price_cents, 0);
@@ -119,7 +141,7 @@ async function handleSquareWebhook(req) {
     if (await claimUnpaidOrderForLateRefund(order_id, paymentFields)) {
       console.warn(`[WEBHOOK] Payment for order ${order_id} arrived after it was ${order.status} — refunding`);
       try {
-        await createRefund({ payment_id: payment.id, order_id, amount_cents, reason: 'Checkout expired before payment completed' });
+        await createRefund({ payment_id: payment.id, order_id, device_id: order.device_id, amount_cents, reason: 'Checkout expired before payment completed', sandbox });
         console.log(`[REFUND] Square refund issued for order ${order_id} (late payment)`);
       } catch (refundErr) {
         console.error(`[REFUND] Square refund failed for order ${order_id}:`, refundErr.message);
@@ -135,8 +157,9 @@ async function handleSquareWebhook(req) {
   //    decrementStockForItems) — if stock ran out for even one line item
   //    between checkout creation and payment completion (race with another
   //    buyer), none of it is taken, and we refund instead of unlocking for
-  //    items we don't have.
-  const stockLines = order.items.filter((it) => it.item_id).map((it) => ({ item_id: it.item_id, quantity: it.quantity }));
+  //    items we don't have. Test orders leave stock alone, so a test run
+  //    (pay, open, close) doesn't throw the counts off.
+  const stockLines = order.sandbox ? [] : order.items.filter((it) => it.item_id).map((it) => ({ item_id: it.item_id, quantity: it.quantity }));
 
   if (stockLines.length > 0) {
     const ok = await decrementStockForItems(stockLines);
@@ -145,7 +168,7 @@ async function handleSquareWebhook(req) {
       await updateOrder(order_id, { status: 'refunded' });
       await logActivity({ order_id, device_id: order.device_id, source: 'server', event: 'out_of_stock' });
       try {
-        await createRefund({ payment_id: payment.id, order_id, amount_cents, reason: 'Sold out before payment completed' });
+        await createRefund({ payment_id: payment.id, order_id, device_id: order.device_id, amount_cents, reason: 'Sold out before payment completed', sandbox });
         console.log(`[REFUND] Square refund issued for order ${order_id} (out of stock)`);
       } catch (refundErr) {
         console.error(`[REFUND] Square refund failed for order ${order_id}:`, refundErr.message);
@@ -167,7 +190,7 @@ async function handleSquareWebhook(req) {
     if (stockLines.length > 0) await restoreStockForItems(stockLines);
     if (payment.id) {
       try {
-        await createRefund({ payment_id: payment.id, order_id, amount_cents, reason: 'Fridge could not be unlocked' });
+        await createRefund({ payment_id: payment.id, order_id, device_id: order.device_id, amount_cents, reason: 'Fridge could not be unlocked', sandbox });
         console.log(`[REFUND] Square refund issued for order ${order_id}`);
       } catch (refundErr) {
         console.error(`[REFUND] Square refund failed for order ${order_id}:`, refundErr.message);
@@ -182,10 +205,11 @@ async function handleSquareWebhook(req) {
 // Square computes: Base64( HMAC-SHA256( signatureKey, notificationUrl + rawBody ) )
 // https://developer.squareup.com/docs/webhooks/validate-webhooks
 
-function verifySquareSignature(req) {
+// key and url come from square.webhookConfig, for whichever subscription
+// the request came in on.
+
+function verifySquareSignature(req, { key: signatureKey, url: notificationUrl }) {
   const sigHeader      = req.headers['x-square-hmacsha256-signature'];
-  const signatureKey   = process.env.SQUARE_WEBHOOK_SIGNATURE_KEY;
-  const notificationUrl = process.env.SQUARE_WEBHOOK_URL;
 
   if (!sigHeader || !signatureKey || !notificationUrl) {
     console.warn('[WEBHOOK] Missing signature header or env vars — skipping verification in dev');

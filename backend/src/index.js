@@ -6,10 +6,11 @@ const { connectMQTT, emitter, isAdminUnlockActive } = require('./mqttClient');
 const {
   initDB, getOrder, updateOrder, expireStalePendingOrders,
   getInProgressOrderForDevice, markDoorOpened, completeOrderIfDoorOpened, completeStaleDispensingOrders,
+  cancelPendingTestOrders,
 } = require('./orderStore');
 const { initItemsTable, restoreStockForItems } = require('./itemStore');
 const { initSettingsTable } = require('./settingsStore');
-const { initDevicesTable } = require('./deviceStore');
+const { initDevicesTable, expireTestModes } = require('./deviceStore');
 const { initActivityTable, logActivity } = require('./activityLog');
 const { initWeatherTable, refreshWeather } = require('./weather');
 const { createRefund } = require('./square');
@@ -77,7 +78,8 @@ emitter.on('deviceEvent', async ({ device_id, event, order_id: eventOrderId }) =
       case 'unlock_timeout': {
         console.warn(`[EVT] Unlock timeout for order ${order_id} — refund needed`);
         await updateOrder(order_id, { status: 'timed_out' });
-        const stockLines = order.items.filter((it) => it.item_id).map((it) => ({ item_id: it.item_id, quantity: it.quantity }));
+        // A test order never took stock, so there's none to give back.
+        const stockLines = order.sandbox ? [] : order.items.filter((it) => it.item_id).map((it) => ({ item_id: it.item_id, quantity: it.quantity }));
         if (stockLines.length > 0) await restoreStockForItems(stockLines);
         const payment_id = order.square_payment_id;
         if (payment_id) {
@@ -86,7 +88,7 @@ emitter.on('deviceEvent', async ({ device_id, event, order_id: eventOrderId }) =
             // tax); fall back to the pre-tax item sum only for orders that
             // predate that column being populated.
             const amount_cents = order.total_cents ?? order.items.reduce((sum, it) => sum + it.quantity * it.unit_price_cents, 0);
-            await createRefund({ payment_id, order_id, amount_cents });
+            await createRefund({ payment_id, order_id, device_id, amount_cents, sandbox: order.sandbox });
             console.log(`[REFUND] Square refund issued for order ${order_id}`);
           } catch (err) {
             console.error(`[REFUND] Square refund failed for order ${order_id}:`, err.message);
@@ -104,6 +106,17 @@ emitter.on('deviceEvent', async ({ device_id, event, order_id: eventOrderId }) =
     console.error('[EVT] Error handling device event:', err.message);
   }
 });
+
+// Test mode switches itself off after a while. Recorded here, since nothing
+// else notices, and any test checkout still open is cancelled so it doesn't
+// hold the fridge for real customers.
+async function endExpiredTestModes() {
+  for (const device_id of await expireTestModes()) {
+    console.log(`[DEVICES] Test mode ended for ${device_id}`);
+    await logActivity({ device_id, source: 'server', event: 'test_mode_off', detail: { expired: true } });
+    await cancelPendingTestOrders(device_id);
+  }
+}
 
 // Last-resort guard: Express 4 doesn't catch errors thrown from async route
 // handlers, and Node exits on an unhandled rejection by default. One bad
@@ -129,9 +142,13 @@ async function start() {
   await connectMQTT();
 
   // Sweep abandoned pending orders (checkout started, never paid) over to
-  // 'timed_out' so they don't sit as 'pending' forever in the dashboard, and
-  // complete dispensing orders whose door-close message was lost.
+  // 'timed_out' so they don't sit as 'pending' forever in the dashboard,
+  // complete dispensing orders whose door-close message was lost, and switch
+  // off test mode once its time is up.
   setInterval(() => {
+    endExpiredTestModes().catch((err) => {
+      console.error('[DEVICES] Failed to end expired test modes:', err.message);
+    });
     expireStalePendingOrders().catch((err) => {
       console.error('[ORDER] Failed to expire stale pending orders:', err.message);
     });

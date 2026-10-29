@@ -1,30 +1,65 @@
 'use strict';
 const { logActivity } = require('./activityLog');
 
-// ── Helpers ───────────────────────────────────────────────────────────────────
+// Two sets of Square credentials. The live set (SQUARE_*) takes real money.
+// The sandbox set (SQUARE_SANDBOX_*) is used for orders placed while a
+// fridge is in test mode, so a test card works and nothing is charged.
+// Every call says which set it's for: an order keeps the mode it was placed
+// in, so a refund after test mode has ended still goes to the sandbox.
 
-function squareHeaders() {
-  return {
-    'Authorization': `Bearer ${process.env.SQUARE_ACCESS_TOKEN}`,
-    'Content-Type':   'application/json',
-    'Square-Version': '2024-01-18',
+const SANDBOX_BASE = 'https://connect.squareupsandbox.com';
+
+function creds(sandbox) {
+  return sandbox ? {
+    base:        SANDBOX_BASE,
+    token:       process.env.SQUARE_SANDBOX_ACCESS_TOKEN,
+    location_id: process.env.SQUARE_SANDBOX_LOCATION_ID,
+  } : {
+    // Sandbox:    https://connect.squareupsandbox.com
+    // Production: https://connect.squareup.com
+    base:        process.env.SQUARE_API_BASE || SANDBOX_BASE,
+    token:       process.env.SQUARE_ACCESS_TOKEN,
+    location_id: process.env.SQUARE_LOCATION_ID,
   };
 }
 
-function squareBase() {
-  // Sandbox:    https://connect.squareupsandbox.com
-  // Production: https://connect.squareup.com
-  return process.env.SQUARE_API_BASE || 'https://connect.squareupsandbox.com';
+// What Square signs each webhook with: the subscription's signature key and
+// the exact URL it posts to. The sandbox subscription is a separate one, set
+// up under Sandbox in the Square Developer Dashboard.
+function sandboxWebhookUrl() {
+  if (process.env.SQUARE_SANDBOX_WEBHOOK_URL) return process.env.SQUARE_SANDBOX_WEBHOOK_URL;
+  return process.env.BASE_URL ? `${process.env.BASE_URL.replace(/\/+$/, '')}/webhooks/square-sandbox` : null;
 }
 
-async function squareFetch(path, options = {}) {
-  const res = await fetch(`${squareBase()}${path}`, {
+function webhookConfig(sandbox) {
+  return sandbox
+    ? { key: process.env.SQUARE_SANDBOX_WEBHOOK_SIGNATURE_KEY, url: sandboxWebhookUrl() }
+    : { key: process.env.SQUARE_WEBHOOK_SIGNATURE_KEY,         url: process.env.SQUARE_WEBHOOK_URL };
+}
+
+// Test mode can only be turned on once every sandbox setting is there.
+function sandboxConfigured() {
+  const { token, location_id } = creds(true);
+  const { key, url } = webhookConfig(true);
+  return Boolean(token && location_id && key && url);
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+async function squareFetch(sandbox, path, options = {}) {
+  const { base, token } = creds(sandbox);
+  const res = await fetch(`${base}${path}`, {
     ...options,
-    headers: { ...squareHeaders(), ...(options.headers || {}) },
+    headers: {
+      'Authorization':  `Bearer ${token}`,
+      'Content-Type':   'application/json',
+      'Square-Version': '2024-01-18',
+      ...(options.headers || {}),
+    },
   });
   const data = await res.json();
   if (!res.ok) {
-    console.error('[SQUARE] API error:', path, JSON.stringify(data));
+    console.error(`[SQUARE${sandbox ? ' sandbox' : ''}] API error:`, path, JSON.stringify(data));
     throw new Error(`Square ${res.status}: ${JSON.stringify(data.errors ?? data)}`);
   }
   return data;
@@ -35,43 +70,51 @@ async function squareFetch(path, options = {}) {
 // Square terminal's catalog, instead of hardcoding a percentage that can
 // drift out of sync with the dashboard. Cached in memory — tax codes change
 // at most a few times a year, not worth a Square API call on every checkout.
+// The sandbox has its own catalog, so its own cache. It usually has no tax
+// set up, which is fine for a test, so its problems are logged as plain lines
+// (console.error shows as an error on Railway).
 
 const TAX_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
-let taxCache = { catalogObjectId: null, fetchedAt: 0 };
+const taxCache = {
+  live:    { catalogObjectId: null, fetchedAt: 0 },
+  sandbox: { catalogObjectId: null, fetchedAt: 0 },
+};
 
-async function getTaxCatalogObjectId() {
-  if (Date.now() - taxCache.fetchedAt < TAX_CACHE_TTL_MS) {
-    return taxCache.catalogObjectId;
+async function getTaxCatalogObjectId(sandbox) {
+  const mode = sandbox ? 'sandbox' : 'live';
+  const logProblem = sandbox ? console.log : console.error;
+  if (Date.now() - taxCache[mode].fetchedAt < TAX_CACHE_TTL_MS) {
+    return taxCache[mode].catalogObjectId;
   }
 
   try {
-    const data = await squareFetch('/v2/catalog/list?types=TAX');
+    const data = await squareFetch(sandbox, '/v2/catalog/list?types=TAX');
     const enabledTaxes = (data.objects || []).filter((o) => o.tax_data?.enabled !== false);
 
     let match;
     if (process.env.SQUARE_TAX_NAME) {
       match = enabledTaxes.find((o) => o.tax_data?.name === process.env.SQUARE_TAX_NAME);
       if (!match) {
-        console.error(`[SQUARE] No enabled catalog tax named "${process.env.SQUARE_TAX_NAME}" found — charging no tax`);
+        logProblem(`[SQUARE] No enabled ${mode} catalog tax named "${process.env.SQUARE_TAX_NAME}" found — charging no tax`);
       }
     } else if (enabledTaxes.length === 1) {
       match = enabledTaxes[0];
     } else if (enabledTaxes.length > 1) {
-      console.error(
-        '[SQUARE] Multiple enabled catalog taxes found — set SQUARE_TAX_NAME to pick one:',
+      logProblem(
+        `[SQUARE] Multiple enabled ${mode} catalog taxes found — set SQUARE_TAX_NAME to pick one:`,
         enabledTaxes.map((o) => o.tax_data?.name).join(', ')
       );
     }
 
-    taxCache = { catalogObjectId: match?.id ?? null, fetchedAt: Date.now() };
+    taxCache[mode] = { catalogObjectId: match?.id ?? null, fetchedAt: Date.now() };
   } catch (err) {
-    console.error('[SQUARE] Failed to refresh tax catalog, keeping last known value:', err.message);
+    logProblem(`[SQUARE] Failed to refresh ${mode} tax catalog, keeping last known value:`, err.message);
     // Don't let a transient API failure drop tax entirely — just retry on
     // the next TTL window instead of hammering Square with retries now.
-    taxCache = { ...taxCache, fetchedAt: Date.now() };
+    taxCache[mode] = { ...taxCache[mode], fetchedAt: Date.now() };
   }
 
-  return taxCache.catalogObjectId;
+  return taxCache[mode].catalogObjectId;
 }
 
 // ── createPaymentLink ─────────────────────────────────────────────────────────
@@ -82,21 +125,21 @@ async function getTaxCatalogObjectId() {
 // line_items: [{ name, quantity, amount_cents }, ...]
 // Returns: { checkout_url, square_order_id }
 
-async function createPaymentLink({ order_id, line_items, redirect_url }) {
-  const { SQUARE_LOCATION_ID } = process.env;
-  if (!SQUARE_LOCATION_ID) throw new Error('SQUARE_LOCATION_ID env var not set');
+async function createPaymentLink({ order_id, line_items, redirect_url, sandbox = false }) {
+  const { location_id } = creds(sandbox);
+  if (!location_id) throw new Error(`${sandbox ? 'SQUARE_SANDBOX_LOCATION_ID' : 'SQUARE_LOCATION_ID'} env var not set`);
 
-  const taxCatalogObjectId = await getTaxCatalogObjectId();
+  const taxCatalogObjectId = await getTaxCatalogObjectId(sandbox);
   const taxes = taxCatalogObjectId
     ? [{ uid: 'sales_tax', catalog_object_id: taxCatalogObjectId, scope: 'ORDER' }]
     : undefined;
 
-  const data = await squareFetch('/v2/online-checkout/payment-links', {
+  const data = await squareFetch(sandbox, '/v2/online-checkout/payment-links', {
     method: 'POST',
     body: JSON.stringify({
       idempotency_key: order_id,
       order: {
-        location_id:  SQUARE_LOCATION_ID,
+        location_id,
         reference_id: order_id,
         line_items: line_items.map((li) => ({
           name:     li.name,
@@ -125,8 +168,8 @@ async function createPaymentLink({ order_id, line_items, redirect_url }) {
 // Used in the webhook handler because the sandbox sometimes omits
 // reference_id from the webhook payload — this call gets it authoritatively.
 
-async function getSquareOrder(square_order_id) {
-  const data = await squareFetch(`/v2/orders/${square_order_id}`);
+async function getSquareOrder(square_order_id, sandbox = false) {
+  const data = await squareFetch(sandbox, `/v2/orders/${square_order_id}`);
   return data.order; // { id, reference_id, state, ... }
 }
 
@@ -135,11 +178,13 @@ async function getSquareOrder(square_order_id) {
 // Called when an order transitions to 'refunded' after a failed or timed-out unlock.
 // reason shows in the Square dashboard, so callers pass the real one.
 // Every attempt is recorded on the order's activity timeline.
+// sandbox: the order's own mode (orders.sandbox), not the fridge's current one.
 
-async function createRefund({ payment_id, order_id, amount_cents, reason = 'Unlock timeout — item not dispensed' }) {
+async function createRefund({ payment_id, order_id, device_id = null, amount_cents, reason = 'Unlock timeout — item not dispensed', sandbox = false }) {
   const cents = amount_cents ?? parseInt(process.env.ITEM_PRICE_CENTS || '300', 10);
+  const detail = { amount_cents: cents, reason, ...(sandbox ? { sandbox: true } : {}) };
   try {
-    const data = await squareFetch('/v2/refunds', {
+    const data = await squareFetch(sandbox, '/v2/refunds', {
       method: 'POST',
       body: JSON.stringify({
         idempotency_key: `refund-${order_id}`,
@@ -151,12 +196,12 @@ async function createRefund({ payment_id, order_id, amount_cents, reason = 'Unlo
         },
       }),
     });
-    await logActivity({ order_id, source: 'server', event: 'refund_issued', detail: { amount_cents: cents, reason } });
+    await logActivity({ order_id, device_id, source: 'server', event: 'refund_issued', detail });
     return data;
   } catch (err) {
-    await logActivity({ order_id, source: 'server', event: 'refund_failed', detail: { amount_cents: cents, reason, error: err.message } });
+    await logActivity({ order_id, device_id, source: 'server', event: 'refund_failed', detail: { ...detail, error: err.message } });
     throw err;
   }
 }
 
-module.exports = { createPaymentLink, getSquareOrder, createRefund };
+module.exports = { createPaymentLink, getSquareOrder, createRefund, webhookConfig, sandboxConfigured, sandboxWebhookUrl };

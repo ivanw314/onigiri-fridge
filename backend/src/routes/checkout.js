@@ -1,8 +1,9 @@
 'use strict';
 const { Router } = require('express');
 const { isDeviceOnline } = require('../mqttClient');
-const { createOrder, addOrderItems, updateOrder, getActiveOrderForDevice, cancelPendingOrderForDevice } = require('../orderStore');
+const { createOrder, addOrderItems, updateOrder, getActiveOrderForDevice, cancelPendingOrder } = require('../orderStore');
 const { getItem } = require('../itemStore');
+const { isTestOn } = require('../deviceStore');
 const { createPaymentLink } = require('../square');
 const { logActivity } = require('../activityLog');
 
@@ -11,7 +12,8 @@ const router = Router();
 const MAX_CART_LINES = 50;
 
 // POST /api/checkout
-// Body: { device_id, items: [{ item_id, quantity }, ...] }
+// Body: { device_id, test, items: [{ item_id, quantity }, ...] }
+// test: whether the buy page showed the fridge in test mode.
 // Creates an internal order covering every distinct item in the cart,
 // creates a single Square Quick Pay link for the whole cart, and returns
 // the checkout URL for the browser to redirect to.
@@ -34,6 +36,16 @@ router.post('/', async (req, res) => {
   // open across a network blip and click Pay after the device went offline.
   if (!isDeviceOnline(device_id)) {
     return res.status(503).json({ error: 'Device is currently offline. Please try again.' });
+  }
+
+  // Read once: the order keeps this mode for good, whatever the fridge's
+  // test mode does afterwards. If it changed since the page loaded, the
+  // customer decided to pay without seeing that (a tester about to be
+  // charged for real when test mode ran out, or a customer about to be sent
+  // to the sandbox), so the page reloads instead.
+  const sandbox = isTestOn(device_id);
+  if (Boolean(req.body.test) !== sandbox) {
+    return res.status(409).json({ error: 'Test mode just changed. Reloading…', test_mode_changed: true });
   }
 
   // Resolve + validate each cart line against the live catalog before
@@ -72,7 +84,7 @@ router.post('/', async (req, res) => {
   // 1. Create the order shell, then snapshot each cart line as an order_item
   //    — item name/price are captured now so later catalog edits or
   //    deletions never affect this order's display or refund amount.
-  const order = await createOrder({ device_id });
+  const order = await createOrder({ device_id, sandbox });
 
   try {
     await addOrderItems(order.id, resolvedLines.map(({ item, quantity }) => ({
@@ -89,6 +101,7 @@ router.post('/', async (req, res) => {
     const { checkout_url, square_order_id } = await createPaymentLink({
       order_id: order.id,
       redirect_url,
+      sandbox: order.sandbox,
       line_items: resolvedLines.map(({ item, quantity }) => ({
         name:         item.name,
         quantity,
@@ -98,7 +111,10 @@ router.post('/', async (req, res) => {
 
     // Attach the Square order ID so the webhook handler can match it back
     await updateOrder(order.id, { square_order_id });
-    await logActivity({ order_id: order.id, device_id, source: 'customer', event: 'checkout_started' });
+    await logActivity({
+      order_id: order.id, device_id, source: 'customer', event: 'checkout_started',
+      detail: order.sandbox ? { sandbox: true } : null,
+    });
 
     return res.json({ checkout_url, order_id: order.id });
 
@@ -113,18 +129,18 @@ router.post('/', async (req, res) => {
 });
 
 // POST /api/checkout/cancel
-// Body: { device_id }
+// Body: { device_id, order_id }
 // Called when a customer backs out of the Square checkout page (e.g. to go
-// add a forgotten item to the cart). Frees up the device's pending order
+// add a forgotten item to the cart). Frees up the order they started
 // immediately rather than making them wait out the abandonment timeout.
 // A no-op if the order already advanced past 'pending' (paid, etc.) or
-// there's nothing pending at all.
+// isn't theirs.
 router.post('/cancel', async (req, res) => {
-  const { device_id } = req.body;
+  const { device_id, order_id } = req.body;
   if (!device_id) {
     return res.status(400).json({ error: 'device_id is required' });
   }
-  await cancelPendingOrderForDevice(device_id);
+  await cancelPendingOrder(device_id, order_id);
   res.json({ ok: true });
 });
 

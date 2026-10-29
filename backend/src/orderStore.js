@@ -48,6 +48,9 @@ async function initDB() {
   // order is only ever marked complete once this is set, so a lost message
   // can never complete a sale the customer may not have been able to open.
   await pool.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS door_opened_at TIMESTAMPTZ`);
+  // Placed while the fridge was in test mode, so paid through Square's
+  // sandbox: no real money, and kept out of sales figures and stock.
+  await pool.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS sandbox BOOLEAN NOT NULL DEFAULT false`);
   await pool.query(`
     CREATE TABLE IF NOT EXISTS seen_events (
       event_id   TEXT PRIMARY KEY,
@@ -83,13 +86,15 @@ async function getActiveOrderForDevice(device_id) {
 // forgotten item) free their device up immediately instead of waiting out
 // the timeout sweep. No payment was taken yet, so this is just a status
 // flip — no refund or stock restore needed. Scoped to status = 'pending'
-// so it can never cancel an order that's already been paid.
-async function cancelPendingOrderForDevice(device_id) {
+// so it can never cancel an order that's already been paid, and to the
+// order this browser started, so a stale page can't cancel someone else's.
+async function cancelPendingOrder(device_id, order_id) {
+  if (!isUuid(order_id)) return null;
   const { rows } = await pool.query(
     `UPDATE orders SET status = 'cancelled', updated_at = NOW()
-     WHERE device_id = $1 AND status = 'pending'
+     WHERE id = $1 AND device_id = $2 AND status = 'pending'
      RETURNING id`,
-    [device_id]
+    [order_id, device_id]
   );
   const order = rows[0] ?? null;
   if (order) {
@@ -98,6 +103,24 @@ async function cancelPendingOrderForDevice(device_id) {
     await logActivity({ order_id: order.id, device_id, source: 'customer', event: 'checkout_cancelled' });
   }
   return order;
+}
+
+// When a fridge's test mode ends, a test checkout still open would hold the
+// fridge until it expired, so real customers couldn't buy. Cancelled
+// instead; if it's paid anyway, the webhook refunds it like any late payment.
+async function cancelPendingTestOrders(device_id) {
+  const { rows } = await pool.query(
+    `UPDATE orders SET status = 'cancelled', updated_at = NOW()
+     WHERE device_id = $1 AND status = 'pending' AND sandbox
+     RETURNING id`,
+    [device_id]
+  );
+  for (const { id } of rows) {
+    console.log(`[ORDER] Cancelled test order ${id} (test mode ended)`);
+    _notifySSEClients(id, 'cancelled');
+    await logActivity({ order_id: id, device_id, source: 'server', event: 'checkout_cancelled', detail: { test_mode_ended: true } });
+  }
+  return rows.length;
 }
 
 // Flips orders that were created but never paid within the timeout window
@@ -238,16 +261,16 @@ async function completeStaleDispensingOrders() {
   return rows.length;
 }
 
-async function createOrder({ device_id }) {
+async function createOrder({ device_id, sandbox = false }) {
   const id = uuidv4();
   const { rows } = await pool.query(
-    `INSERT INTO orders (id, device_id, status, created_at, updated_at)
-     VALUES ($1, $2, 'pending', NOW(), NOW())
+    `INSERT INTO orders (id, device_id, status, sandbox, created_at, updated_at)
+     VALUES ($1, $2, 'pending', $3, NOW(), NOW())
      RETURNING *`,
-    [id, device_id]
+    [id, device_id, sandbox]
   );
   const order = rows[0];
-  console.log(`[ORDER] Created ${order.id} for device ${device_id}`);
+  console.log(`[ORDER] Created ${sandbox ? 'test order ' : ''}${order.id} for device ${device_id}`);
   return order;
 }
 
@@ -344,30 +367,54 @@ async function deleteAllOrders() {
   return rowCount;
 }
 
+async function deleteTestOrders() {
+  const { rowCount } = await pool.query('DELETE FROM orders WHERE sandbox');
+  return rowCount;
+}
+
+// ── Sales figures ─────────────────────────────────────────────────────────────
+
+// The orders that count toward sales figures: never test orders, and only
+// one fridge's when a device id is given. $n is the device id (or NULL for
+// every fridge). The cast means the parameter is always used, which
+// Postgres insists on.
+function salesScope(alias, n) {
+  return `NOT ${alias}.sandbox AND ($${n}::text IS NULL OR ${alias}.device_id = $${n})`;
+}
+
+// The store-local day of the first sale, as a subquery with one column,
+// first_day. $1 is the time zone and $n the device id.
+function firstSaleDay(n) {
+  return `(SELECT date_trunc('day', MIN(fo.created_at) AT TIME ZONE $1) AS first_day
+           FROM orders fo WHERE fo.status = 'complete' AND ${salesScope('fo', n)})`;
+}
+
 // "Today" starts at midnight in the store's time zone, not the database
 // server's (UTC by default, which rolled the day over at 5 PM Pacific).
 // AT TIME ZONE handles daylight saving.
-async function getOrderStats(timezone) {
+async function getOrderStats(timezone, device_id = null) {
   const [{ rows: todayRows }, { rows: totalRows }, { rows: dayRows }, { rows: itemRows }] = await Promise.all([
     pool.query(
       `SELECT COALESCE(SUM(oi.quantity), 0) AS count,
               COALESCE(SUM(oi.quantity * oi.unit_price_cents), 0) AS revenue_cents
        FROM orders o
        JOIN order_items oi ON oi.order_id = o.id
-       WHERE o.status = 'complete'
+       WHERE o.status = 'complete' AND ${salesScope('o', 2)}
          AND o.created_at >= date_trunc('day', NOW() AT TIME ZONE $1) AT TIME ZONE $1`,
-      [timezone]
+      [timezone, device_id]
     ),
     pool.query(
       `SELECT COALESCE(SUM(oi.quantity), 0) AS count,
               COALESCE(SUM(oi.quantity * oi.unit_price_cents), 0) AS revenue_cents
        FROM orders o
        JOIN order_items oi ON oi.order_id = o.id
-       WHERE o.status = 'complete'`
+       WHERE o.status = 'complete' AND ${salesScope('o', 1)}`,
+      [device_id]
     ),
     // Exactly 7 rows (today and the 6 days before), zero-filled. Each day's
     // bounds are converted from store-local midnight separately, so a
-    // daylight-saving day is correctly 23 or 25 hours long.
+    // daylight-saving day is correctly 23 or 25 hours long. The filters sit
+    // in the join, so a day with no sales still gets its row.
     pool.query(
       `SELECT to_char(d.day, 'YYYY-MM-DD') AS day,
               COALESCE(SUM(oi.quantity), 0) AS count,
@@ -378,13 +425,13 @@ async function getOrderStats(timezone) {
               INTERVAL '1 day'
             ) AS d(day)
        LEFT JOIN orders o
-         ON o.status = 'complete'
+         ON o.status = 'complete' AND ${salesScope('o', 2)}
         AND o.created_at >= d.day AT TIME ZONE $1
         AND o.created_at <  (d.day + INTERVAL '1 day') AT TIME ZONE $1
        LEFT JOIN order_items oi ON oi.order_id = o.id
        GROUP BY d.day
        ORDER BY d.day`,
-      [timezone]
+      [timezone, device_id]
     ),
     pool.query(
       `SELECT oi.item_name,
@@ -392,11 +439,11 @@ async function getOrderStats(timezone) {
               SUM(oi.quantity * oi.unit_price_cents) AS revenue_cents
        FROM orders o
        JOIN order_items oi ON oi.order_id = o.id
-       WHERE o.status = 'complete'
+       WHERE o.status = 'complete' AND ${salesScope('o', 2)}
          AND o.created_at >= date_trunc('day', NOW() AT TIME ZONE $1) AT TIME ZONE $1
        GROUP BY oi.item_name
        ORDER BY SUM(oi.quantity) DESC, SUM(oi.quantity * oi.unit_price_cents) DESC, oi.item_name`,
-      [timezone]
+      [timezone, device_id]
     ),
   ]);
   return {
@@ -442,14 +489,18 @@ function calendarDaysFor(openDays, today, closed) {
 // closed: the days the fridge isn't in use, as settingsStore's closures()
 // gives them (closed weekdays and closed dates). They aren't counted as days
 // in any average, though a sale made on one still counts in the totals.
-async function getInsights(timezone, days, closed = { days: [], dates: [] }) {
-  // Every range query takes both parameters, with days NULL meaning no lower
-  // bound, so the all-time case runs the same SQL.
+// device_id: one fridge's figures, or null for every fridge.
+async function getInsights(timezone, days, closed = { days: [], dates: [] }, device_id = null) {
+  // Every range query takes the time zone and days, with days NULL meaning no
+  // lower bound, so the all-time case runs the same SQL. Test orders never
+  // count, and the device id goes last in every query's parameters (see
+  // salesScope).
   const today   = `date_trunc('day', NOW() AT TIME ZONE $1)`;
-  const params  = [timezone, days];
+  const params  = [timezone, days, device_id];
   const start   = `${today} - INTERVAL '1 day' * ($2::int - 1)`;
   const inRange = `AND ($2::int IS NULL OR o.created_at >= (${start}) AT TIME ZONE $1)`;
-  const sales   = `FROM orders o JOIN order_items oi ON oi.order_id = o.id WHERE o.status = 'complete' ${inRange}`;
+  const sales   = `FROM orders o JOIN order_items oi ON oi.order_id = o.id
+                   WHERE o.status = 'complete' AND ${salesScope('o', 3)} ${inRange}`;
 
   const [
     statusQ, totalsQ, hourQ, dowQ, dayCountQ, itemQ, pairQ, forecastQ, windowQ,
@@ -462,7 +513,7 @@ async function getInsights(timezone, days, closed = { days: [], dates: [] }) {
       `SELECT COUNT(*) FILTER (WHERE o.status = 'refunded'
                                   OR (o.status = 'timed_out' AND o.square_payment_id IS NOT NULL)) AS refunded,
               COUNT(*) FILTER (WHERE o.status = 'timed_out' AND o.square_payment_id IS NULL) AS abandoned
-       FROM orders o WHERE true ${inRange}`,
+       FROM orders o WHERE ${salesScope('o', 3)} ${inRange}`,
       params
     ),
     pool.query(
@@ -489,13 +540,12 @@ async function getInsights(timezone, days, closed = { days: [], dates: [] }) {
     // Closed days aren't counted at all.
     pool.query(
       `SELECT EXTRACT(ISODOW FROM d)::int AS dow, COUNT(*) AS days
-       FROM (SELECT date_trunc('day', MIN(created_at) AT TIME ZONE $1) AS first_day
-             FROM orders WHERE status = 'complete') f,
+       FROM ${firstSaleDay(5)} f,
             generate_series(CASE WHEN $2::int IS NULL THEN f.first_day ELSE GREATEST(${start}, f.first_day) END,
                             ${today}, INTERVAL '1 day') AS d
        WHERE ${openDaySql('d', 3)}
        GROUP BY 1`,
-      [...params, closed.days, closed.dates]
+      [timezone, days, closed.days, closed.dates, device_id]
     ),
     pool.query(
       `SELECT oi.item_name, SUM(oi.quantity) AS quantity,
@@ -510,7 +560,7 @@ async function getInsights(timezone, days, closed = { days: [], dates: [] }) {
        FROM orders o
        JOIN order_items a ON a.order_id = o.id
        JOIN order_items b ON b.order_id = o.id AND a.item_name < b.item_name
-       WHERE o.status = 'complete' ${inRange}
+       WHERE o.status = 'complete' AND ${salesScope('o', 3)} ${inRange}
        GROUP BY 1, 2
        ORDER BY 3 DESC, 1, 2
        LIMIT 3`,
@@ -524,12 +574,13 @@ async function getInsights(timezone, days, closed = { days: [], dates: [] }) {
        LEFT JOIN (
          SELECT oi.item_id, SUM(oi.quantity) AS sold
          FROM orders o JOIN order_items oi ON oi.order_id = o.id
-         WHERE o.status = 'complete' AND o.created_at >= (${today} - INTERVAL '13 days') AT TIME ZONE $1
+         WHERE o.status = 'complete' AND ${salesScope('o', 2)}
+           AND o.created_at >= (${today} - INTERVAL '13 days') AT TIME ZONE $1
          GROUP BY oi.item_id
        ) s ON s.item_id = i.id
        WHERE i.active
        ORDER BY i.name`,
-      [timezone]
+      [timezone, device_id]
     ),
     // That window's length, how many of its days were open, and today's
     // date for turning open days of stock back into calendar days.
@@ -537,10 +588,9 @@ async function getInsights(timezone, days, closed = { days: [], dates: [] }) {
       `SELECT COUNT(*) AS days,
               COUNT(*) FILTER (WHERE ${openDaySql('d', 2)}) AS open_days,
               to_char(${today}, 'YYYY-MM-DD') AS today
-       FROM (SELECT date_trunc('day', MIN(created_at) AT TIME ZONE $1) AS first_day
-             FROM orders WHERE status = 'complete') f,
+       FROM ${firstSaleDay(4)} f,
             generate_series(GREATEST(${today} - INTERVAL '13 days', f.first_day), ${today}, INTERVAL '1 day') AS d`,
-      [timezone, closed.days, closed.dates]
+      [timezone, closed.days, closed.dates, device_id]
     ),
     // The same number of days just before the range, cut off at the same
     // time of day, to compare against. Not for all time.
@@ -549,7 +599,7 @@ async function getInsights(timezone, days, closed = { days: [], dates: [] }) {
               COALESCE(SUM(oi.quantity), 0) AS items,
               COALESCE(SUM(oi.quantity * oi.unit_price_cents), 0) AS revenue_cents
        FROM orders o JOIN order_items oi ON oi.order_id = o.id
-       WHERE o.status = 'complete'
+       WHERE o.status = 'complete' AND ${salesScope('o', 3)}
          AND o.created_at >= (${start} - INTERVAL '1 day' * $2::int) AT TIME ZONE $1
          AND o.created_at <  NOW() - INTERVAL '1 day' * $2::int`,
       params
@@ -559,11 +609,10 @@ async function getInsights(timezone, days, closed = { days: [], dates: [] }) {
     days === null ? null : pool.query(
       `SELECT COUNT(*) FILTER (WHERE ${openDaySql('d', 3)}) AS open_days,
               MIN(f.first_day) <= MIN(d) AS covered
-       FROM (SELECT date_trunc('day', MIN(created_at) AT TIME ZONE $1) AS first_day
-             FROM orders WHERE status = 'complete') f,
+       FROM ${firstSaleDay(5)} f,
             generate_series(${start} - INTERVAL '1 day' * $2::int, ${today} - INTERVAL '1 day' * $2::int,
                             INTERVAL '1 day') AS d`,
-      [...params, closed.days, closed.dates]
+      [timezone, days, closed.days, closed.dates, device_id]
     ),
     // Each open day of the last SELLOUT_DAYS an item sold out, or spent
     // entirely sold out (a sell-out that carried over from an earlier day
@@ -600,10 +649,9 @@ async function getInsights(timezone, days, closed = { days: [], dates: [] }) {
               MIN(t.since_day) > COALESCE(${start}, MIN(f.first_day)) AS partial
        FROM (SELECT date_trunc('day', value::timestamptz AT TIME ZONE $1) AS since_day
              FROM settings WHERE key = 'sellouts_since') t,
-            (SELECT date_trunc('day', MIN(created_at) AT TIME ZONE $1) AS first_day
-             FROM orders WHERE status = 'complete') f,
+            ${firstSaleDay(5)} f,
             generate_series(GREATEST(t.since_day, f.first_day, ${start}), ${today}, INTERVAL '1 day') AS d`,
-      [timezone, SELLOUT_DAYS, closed.days, closed.dates]
+      [timezone, SELLOUT_DAYS, closed.days, closed.dates, device_id]
     ),
   ]);
 
@@ -730,7 +778,8 @@ module.exports = {
   createOrder,
   addOrderItems,
   getActiveOrderForDevice,
-  cancelPendingOrderForDevice,
+  cancelPendingOrder,
+  cancelPendingTestOrders,
   expireStalePendingOrders,
   claimPendingOrderForPayment,
   claimUnpaidOrderForLateRefund,
@@ -743,8 +792,11 @@ module.exports = {
   getRecentOrders,
   getOrderStats,
   getInsights,
+  salesScope,
+  firstSaleDay,
   deleteOrder,
   deleteAllOrders,
+  deleteTestOrders,
   isDuplicateEvent,
   addSSEClient,
   removeSSEClient,

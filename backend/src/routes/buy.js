@@ -2,6 +2,7 @@
 const { Router } = require('express');
 const { isDeviceOnline } = require('../mqttClient');
 const { getActiveItems, getCategories } = require('../itemStore');
+const { isTestOn } = require('../deviceStore');
 
 const router = Router();
 
@@ -37,6 +38,7 @@ function groupIntoSections(items, categories) {
 router.get('/:device_id', async (req, res) => {
   const { device_id } = req.params;
   const online        = isDeviceOnline(device_id);
+  const test          = isTestOn(device_id);
   const [items, categories] = online ? await Promise.all([getActiveItems(), getCategories()]) : [[], []];
 
   let bodyHtml;
@@ -228,10 +230,20 @@ router.get('/:device_id', async (req, res) => {
     button.pay-btn:disabled { background: #bbb; cursor: not-allowed; opacity: 1; }
     .error { color: #c00; font-size: 0.85rem; margin-top: 0.5rem; }
     .error:empty { display: none; }
+    .test-banner {
+      background: #fff4d6;
+      color: #6b4e00;
+      border-radius: 10px;
+      padding: 0.6rem 0.8rem;
+      font-size: 0.85rem;
+      line-height: 1.4;
+      margin-bottom: 1rem;
+    }
   </style>
 </head>
 <body>
   <div class="card">
+    ${test ? `<p class="test-banner"><strong>Test mode.</strong> Payments aren't real right now; only Square test cards work.</p>` : ''}
     ${STORE_LOGO_URL()
       ? `<img class="logo" src="${escapeHtml(STORE_LOGO_URL())}" alt="${escapeHtml(STORE_NAME())}">`
       : `<div class="emoji">🍙</div>`}
@@ -242,7 +254,8 @@ router.get('/:device_id', async (req, res) => {
   ${online && items.length ? `<script>
     var DEVICE_ID    = ${JSON.stringify(device_id)};
     var CART_KEY     = 'onigiri_cart_' + DEVICE_ID;
-    var PENDING_KEY  = 'onigiri_checkout_pending_' + DEVICE_ID;
+    var PENDING_KEY  = 'onigiri_checkout_pending_' + DEVICE_ID;   // holds the order id
+    var TEST_MODE    = ${test};
     var cart = {}; // item_id -> { price, maxQty, qty }
 
     var rows    = Array.prototype.slice.call(document.querySelectorAll('.item-row'));
@@ -283,7 +296,8 @@ router.get('/:device_id', async (req, res) => {
     // Square checkout and are now back, free up the pending order right
     // away instead of leaving the customer stuck until the timeout sweep.
     window.addEventListener('pageshow', function() {
-      if (!sessionStorage.getItem(PENDING_KEY)) return;
+      var pendingOrder = sessionStorage.getItem(PENDING_KEY);
+      if (!pendingOrder) return;
       sessionStorage.removeItem(PENDING_KEY);
       payBtn.disabled    = false;
       errMsg.textContent = '';
@@ -291,7 +305,7 @@ router.get('/:device_id', async (req, res) => {
       fetch('/api/checkout/cancel', {
         method:  'POST',
         headers: { 'Content-Type': 'application/json' },
-        body:    JSON.stringify({ device_id: DEVICE_ID }),
+        body:    JSON.stringify({ device_id: DEVICE_ID, order_id: pendingOrder }),
       }).catch(function() { /* best effort — timeout sweep is the fallback */ });
     });
 
@@ -346,14 +360,17 @@ router.get('/:device_id', async (req, res) => {
       fetch('/api/checkout', {
         method:  'POST',
         headers: { 'Content-Type': 'application/json' },
-        body:    JSON.stringify({ device_id: DEVICE_ID, items: cartItems }),
+        body:    JSON.stringify({ device_id: DEVICE_ID, test: TEST_MODE, items: cartItems }),
       }).then(function(res) {
         return res.json().then(function(data) {
+          // Test mode turned on or off since this page loaded. The cart is
+          // saved, so reloading just shows the page as it now is.
+          if (data.test_mode_changed) { window.location.reload(); return; }
           if (!res.ok) throw new Error(data.error || 'Checkout failed');
           // Mark this checkout as in-flight so that if the customer backs
           // out of Square to edit their cart, the pageshow handler above
-          // knows to free up the pending order instead of waiting it out.
-          sessionStorage.setItem(PENDING_KEY, '1');
+          // knows which pending order to free up instead of waiting it out.
+          sessionStorage.setItem(PENDING_KEY, data.order_id);
           window.location.href = data.checkout_url;
         });
       }).catch(function(e) {
