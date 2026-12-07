@@ -3,7 +3,7 @@ const fs   = require('fs');
 const path = require('path');
 const zlib = require('zlib');
 const { pool } = require('./db');
-const { getSettings, setSetting } = require('./settingsStore');
+const { getSettings, setSetting, openDaySql } = require('./settingsStore');
 
 // Weather from the US National Weather Service (api.weather.gov): free for
 // any use, no API key. It only keeps a week of station observations, so each
@@ -25,6 +25,9 @@ const RAINY_HOURS = 2;
 const MIN_HOURS_COVERED = 18;
 // Bands of daily high (°F) for comparing sales; null = open-ended.
 const TEMP_BANDS = [[null, 50], [50, 60], [60, 70], [70, 80], [80, null]];
+// Sales are compared within a weekday, so a weekday needs at least this many
+// days to compare against before its days count.
+const MIN_SAME_WEEKDAY = 2;
 
 const WET = /rain|drizzle|shower|snow|sleet|hail|ice|thunder/i;
 
@@ -223,30 +226,61 @@ const ORDERS_THAT_DAY = (day) => `(SELECT COUNT(*) FROM orders o
      AND o.created_at >= ${day}::timestamp AT TIME ZONE $1
      AND o.created_at <  (${day} + 1)::timestamp AT TIME ZONE $1)`;
 
-// Each rainy day against the dry days of its own weekday, so a rainy spell
-// that happened to land on quiet weekdays isn't blamed on the rain. Only
-// counts rainy days whose weekday has at least 2 dry days to compare with.
-function sameWeekdayRain(days) {
-  const dry = {};
+// Every comparison below is made within a weekday, so the weather that
+// happened to fall on busy Fridays or quiet Mondays isn't credited for it.
+
+// Each day on side 'a' against the average of the 'b' days on its weekday.
+// side(d) is 'a', 'b' or null (left out, e.g. no temperature recorded) and
+// value(d) what's compared. An 'a' day counts only when its weekday has at
+// least MIN_SAME_WEEKDAY 'b' days. actual / expected - 1 is the difference;
+// base_days is how many 'b' days the expected figure comes from.
+function sameWeekday(days, side, value) {
+  const base = {};
   for (const d of days) {
-    if (d.wet) continue;
-    dry[d.dow] = dry[d.dow] || { days: 0, orders: 0 };
-    dry[d.dow].days++;
-    dry[d.dow].orders += d.orders;
+    if (side(d) !== 'b') continue;
+    const b = base[d.dow] || (base[d.dow] = { days: 0, total: 0 });
+    b.days++;
+    b.total += value(d);
   }
-  const out = { rainy_days: 0, orders: 0, expected: 0 };
+  const out = { days: 0, actual: 0, expected: 0, base_days: 0 };
+  const used = new Set();
   for (const d of days) {
-    const base = dry[d.dow];
-    if (!d.wet || !base || base.days < 2) continue;
-    out.rainy_days++;
-    out.orders   += d.orders;
-    out.expected += base.orders / base.days;
+    const b = base[d.dow];
+    if (side(d) !== 'a' || !b || b.days < MIN_SAME_WEEKDAY) continue;
+    out.days++;
+    out.actual   += value(d);
+    out.expected += b.total / b.days;
+    used.add(d.dow);
   }
+  for (const dow of used) out.base_days += base[dow].days;
   return out;
 }
 
-// Units of each active item a day in each kind of weather, counted from the
-// item's first sale so a new item's empty earlier days don't count against it.
+// Orders in each band of daily high against what's usual for the weekday:
+// each day's expected orders are the average of the other days on its
+// weekday (at least MIN_SAME_WEEKDAY of them).
+function tempBands(days) {
+  const byDow = {};
+  for (const d of days) {
+    const w = byDow[d.dow] || (byDow[d.dow] = { days: 0, orders: 0 });
+    w.days++;
+    w.orders += d.orders;
+  }
+  const bands = TEMP_BANDS.map(([from, to]) => ({ from, to, days: 0, orders: 0, expected: 0 }));
+  for (const d of days) {
+    const w = byDow[d.dow];
+    if (d.temp_max_f === null || w.days - 1 < MIN_SAME_WEEKDAY) continue;
+    const b = bands.find((x) => (x.from === null || d.temp_max_f >= x.from) && (x.to === null || d.temp_max_f < x.to));
+    b.days++;
+    b.orders   += d.orders;
+    b.expected += (w.orders - d.orders) / (w.days - 1);
+  }
+  return bands;
+}
+
+// Each active item's units on rainy days against dry days of the same
+// weekday, and on warmer days against cooler ones, counted from the item's
+// first sale so a new item's empty earlier days don't count against it.
 // "Warmer" is the upper half of recorded daily highs, so it adapts to the
 // place and the season.
 function itemsByWeather(days, itemRows, unitRows) {
@@ -254,31 +288,27 @@ function itemsByWeather(days, itemRows, unitRows) {
   const warmFrom = highs.length ? Math.round(highs[Math.floor(highs.length / 2)]) : null;
   const units = {};
   for (const r of unitRows) units[`${r.day} ${r.item_id}`] = r.units;
-  const group = () => ({ days: 0, units: 0 });
   const items = itemRows.map((item) => {
-    const g = { name: item.name, units: 0, wet: group(), dry: group(), warm: group(), cool: group() };
-    for (const d of days) {
-      if (d.day < item.first_day) continue;
-      const u = units[`${d.day} ${item.id}`] || 0;
-      g.units += u;
-      for (const k of [d.wet ? 'wet' : 'dry', d.temp_max_f === null ? null : d.temp_max_f >= warmFrom ? 'warm' : 'cool']) {
-        if (!k) continue;
-        g[k].days++;
-        g[k].units += u;
-      }
-    }
-    return g;
+    const own = days.filter((d) => d.day >= item.first_day)
+      .map((d) => ({ ...d, units: units[`${d.day} ${item.id}`] || 0 }));
+    const value = (d) => d.units;
+    return {
+      name:  item.name,
+      units: own.reduce((sum, d) => sum + d.units, 0),
+      wet:   sameWeekday(own, (d) => (d.wet ? 'a' : 'b'), value),
+      warm:  sameWeekday(own, (d) => (d.temp_max_f === null ? null : d.temp_max_f >= warmFrom ? 'a' : 'b'), value),
+    };
   });
   return { warm_from: warmFrom, items: items.sort((a, b) => b.units - a.units) };
 }
 
 // Sales against the recorded weather: every recorded open day from the first
 // sale on, whatever range is picked. Plus the last few open days one by one,
-// and the forecast from today on.
-async function getWeatherInsights(location, timezone, closedDays) {
+// and the forecast from today on. closed is settingsStore's closures().
+async function getWeatherInsights(location, timezone, closed) {
   if (!location) return { location: null };
-  const params    = [timezone, location.station, closedDays];
-  const openDay   = (d) => `EXTRACT(ISODOW FROM ${d})::int <> ALL($3::int[])`;
+  const params    = [timezone, location.station, closed.days, closed.dates];
+  const openDay   = (d) => openDaySql(d, 3);
   const firstSale = `(SELECT date_trunc('day', MIN(created_at) AT TIME ZONE $1) FROM orders WHERE status = 'complete')`;
   const [daysQ, sinceQ, recentQ, itemsQ, unitsQ] = await Promise.all([
     pool.query(
@@ -324,19 +354,8 @@ async function getWeatherInsights(location, timezone, closedDays) {
     ),
   ]);
 
-  const days  = daysQ.rows.map((r) => ({ ...r, orders: parseInt(r.orders, 10) || 0, wet: r.wet_hours >= RAINY_HOURS }));
-  const rain  = { dry: { days: 0, orders: 0 }, wet: { days: 0, orders: 0 } };
-  const bands = TEMP_BANDS.map(([from, to]) => ({ from, to, days: 0, orders: 0 }));
-  for (const d of days) {
-    const g = d.wet ? rain.wet : rain.dry;
-    g.days++;
-    g.orders += d.orders;
-    if (d.temp_max_f !== null) {
-      const b = bands.find((x) => (x.from === null || d.temp_max_f >= x.from) && (x.to === null || d.temp_max_f < x.to));
-      b.days++;
-      b.orders += d.orders;
-    }
-  }
+  const days    = daysQ.rows.map((r) => ({ ...r, orders: parseInt(r.orders, 10) || 0, wet: r.wet_hours >= RAINY_HOURS }));
+  const wetDays = days.filter((d) => d.wet).length;
 
   const today = new Intl.DateTimeFormat('en-CA', { timeZone: timezone }).format(new Date());   // YYYY-MM-DD
   return {
@@ -344,9 +363,14 @@ async function getWeatherInsights(location, timezone, closedDays) {
     recorded_since: sinceQ.rows[0].since,
     rainy_hours: RAINY_HOURS,
     daytime: [DAYTIME_FROM, DAYTIME_TO],
-    rain,
-    same_weekday: sameWeekdayRain(days),
-    bands,
+    min_same_weekday: MIN_SAME_WEEKDAY,
+    // compared: orders on rainy days against dry days of the same weekday.
+    rain: {
+      wet_days: wetDays,
+      dry_days: days.length - wetDays,
+      compared: sameWeekday(days, (d) => (d.wet ? 'a' : 'b'), (d) => d.orders),
+    },
+    bands: tempBands(days),
     // recorded is false for a day with no weather (station gap, or before
     // recording began).
     recent: recentQ.rows.map((r) => ({

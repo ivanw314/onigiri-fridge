@@ -14,7 +14,7 @@ const {
   getCategories, getCategory, createCategory, renameCategory, moveCategory, deleteCategory,
 } = require('../itemStore');
 const { createRefund } = require('../square');
-const { US_TIMEZONES, getSettings, setSetting } = require('../settingsStore');
+const { US_TIMEZONES, getSettings, setSetting, normalizeClosedDates, closures } = require('../settingsStore');
 const { setLocation, getWeatherInsights } = require('../weather');
 
 const DEVICE_ID = () => process.env.DEVICE_ID || 'onigiri';
@@ -268,6 +268,12 @@ router.get('/', (req, res) => {
     .wx-place { font-weight: 600; font-size: 0.9rem; margin-bottom: 0.75rem; }
     .wx-zip   { display: flex; gap: 0.4rem; margin-bottom: 0.6rem; }
     .wx-zip input { flex: 1; min-width: 0; margin: 0; }
+    input[type="date"] { -webkit-appearance: none; appearance: none; background: #fff; color: #111; min-height: 2.9rem; }
+    input[type="date"]::-webkit-date-and-time-value { text-align: left; }
+    .closed-list .fc-row.past { opacity: 0.55; }
+    .closed-list:empty { display: none; }
+    .closed-list + .closed-range { margin-top: 0.75rem; }
+    .closed-range > div { min-width: 0; }
 
     /* Orders */
     .chips { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 0.5rem; }
@@ -599,9 +605,25 @@ router.get('/', (req, res) => {
         <p class="msg" id="settingsMsg"></p>
 
         <h3 class="item-group-heading chart-heading">Open days</h3>
-        <p class="status-sub" style="margin:0 0 0.75rem">Days the fridge is in use. Closed days don&rsquo;t count toward daily averages or the restock forecast, and are left off the day-of-week chart. A sale made on one still counts in the totals. Saved as you tap.</p>
+        <p class="status-sub" style="margin:0 0 0.75rem">Days the fridge is in use. Closed days don&rsquo;t count toward daily averages, the restock forecast or the weather comparisons, and closed weekdays are left off the day-of-week chart. A sale made on a closed day still counts in the totals. Saved as you tap.</p>
         <div class="chips" id="openDayChips" role="group" aria-label="Open days"></div>
         <p class="msg" id="openDaysMsg"></p>
+
+        <h3 class="item-group-heading chart-heading">Closed dates</h3>
+        <p class="status-sub" style="margin:0 0 0.75rem">Vacations, holidays and other one-off closures, counted the same way as closed weekdays. Keep past ones listed: they stop those days from dragging down the averages.</p>
+        <div class="closed-list" id="closedDatesList"></div>
+        <div class="two-col closed-range">
+          <div>
+            <label class="field-label" for="closedFrom">First closed day</label>
+            <input type="date" id="closedFrom">
+          </div>
+          <div>
+            <label class="field-label" for="closedTo">Last (if more than one)</label>
+            <input type="date" id="closedTo">
+          </div>
+        </div>
+        <button class="secondary" id="closedAddBtn">Add closed dates</button>
+        <p class="msg" id="closedDatesMsg"></p>
 
         <h3 class="item-group-heading chart-heading">Weather location</h3>
         <p class="status-sub" style="margin:0 0 0.75rem">Where the fridge is, for weather from the National Weather Service (US only). Each finished day&rsquo;s weather is recorded from the nearest airport station.</p>
@@ -1002,7 +1024,10 @@ router.get('/', (req, res) => {
     var req = ++insightsReq;
     api('GET', '/admin/insights?range=' + insightsRange).then(function(ins) {
       if (req !== insightsReq) return;
-      var closed = ins.range.closed_days;
+      // Closed weekdays and dates. any: whether there are closures at all, so
+      // the wording says "open days".
+      var closed = { days: ins.range.closed_days, dates: ins.range.closed_dates };
+      closed.any = closed.days.length > 0 || closed.dates.length > 0;
       renderSummary(ins.summary, ins.previous, ins.range, closed);
       renderHours(ins.byHour, ins.range.days_counted);
       renderWeekdays(ins.byWeekday, closed);
@@ -1049,9 +1074,9 @@ router.get('/', (req, res) => {
     var notes = [];
     if (days && s.orders) {
       notes.push('Averages ' + money(s.revenue_cents / days) + ' and ' + (s.orders / days).toFixed(1) + ' orders a day across ' +
-        plural(days, closed.length ? 'open day' : 'day') + '.');
+        plural(days, closed.any ? 'open day' : 'day') + '.');
     }
-    if (p) notes.push('Arrows compare with the previous ' + plural(range.days, 'day') + (closed.length ? ', per open day' : '') + '.');
+    if (p) notes.push('Arrows compare with the previous ' + plural(range.days, 'day') + (closed.any ? ', per open day' : '') + '.');
     else if (range.days) notes.push('A comparison with the previous ' + plural(range.days, 'day') + ' shows once sales go back that far.');
     if (s.abandoned) notes.push(plural(s.abandoned, 'checkout') + ' started but never paid.');
     document.getElementById('insNotes').innerHTML = notes.map(function(t) { return '<p class="hint">' + t + '</p>'; }).join('');
@@ -1084,7 +1109,7 @@ router.get('/', (req, res) => {
   // Averaged per occurrence of each weekday, since a 30-day range has more
   // of some weekdays than others. Closed weekdays are left off.
   function renderWeekdays(rows, closed) {
-    rows = rows.filter(function(d) { return closed.indexOf(d.dow) === -1; });
+    rows = rows.filter(function(d) { return closed.days.indexOf(d.dow) === -1; });
     var avg  = rows.map(function(d) { return d.days ? d.orders / d.days : 0; });
     var peak = avg.reduce(function(p, v, i) { return v > avg[p] ? i : p; }, 0);
     if (!avg[peak]) { dowChart.render([], 'No sales in this range yet.'); return; }
@@ -1126,7 +1151,7 @@ router.get('/', (req, res) => {
   // Days counts both days an item sold out and days it spent sold out from
   // open to close, having never been restocked.
   function renderSellouts(so, closed) {
-    var dayWord = closed.length ? 'open day' : 'day';
+    var dayWord = closed.any ? 'open day' : 'day';
     var since   = so.tracked_since && dayDate(so.tracked_since).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
     document.getElementById('selloutHint').textContent = !so.open_days ? ''
       : so.partial ? 'Out of ' + plural(so.open_days, dayWord) + ' since tracking started on ' + since + '.'
@@ -1217,14 +1242,102 @@ router.get('/', (req, res) => {
     });
   });
 
+  // ── Closed dates ────────────────────────────────────────────────────────────
+  // One-off closures (vacations, holidays) in the Store card, as date ranges.
+  // The whole list is saved on each add or remove.
+
+  var closedDates      = [];      // [{ from, to }], 'YYYY-MM-DD', sorted by from
+  var savingDates      = false;
+  var showAllPast      = false;
+  var CLOSED_PAST_SHOWN = 3;      // past closures listed before "Show earlier"
+  var closedDatesList  = document.getElementById('closedDatesList');
+  var closedDatesMsg   = document.getElementById('closedDatesMsg');
+  var closedFrom       = document.getElementById('closedFrom');
+  var closedTo         = document.getElementById('closedTo');
+  var closedAddBtn     = document.getElementById('closedAddBtn');
+
+  function storeToday() {
+    return new Intl.DateTimeFormat('en-CA', storeTz ? { timeZone: storeTz } : {}).format(new Date());
+  }
+
+  // "Thu, Dec 24, 2026", "Dec 24 – 31, 2026" or "Dec 24, 2026 – Jan 2, 2027".
+  function closureLabel(r) {
+    var a = dayDate(r.from);
+    var b = dayDate(r.to);
+    if (r.from === r.to) return a.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+    var sameYear = a.getFullYear() === b.getFullYear();
+    return a.toLocaleDateString('en-US', sameYear ? { month: 'short', day: 'numeric' } : { month: 'short', day: 'numeric', year: 'numeric' }) +
+      ' – ' + b.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+  }
+
+  function closureDays(r) { return Math.round((Date.parse(r.to) - Date.parse(r.from)) / 86400000) + 1; }
+
+  // Current and upcoming closures first, soonest first, then the latest past
+  // ones.
+  function renderClosedDates() {
+    var today    = storeToday();
+    var sorted   = closedDates.slice().sort(function(a, b) { return a.from < b.from ? -1 : a.from > b.from ? 1 : 0; });
+    var ahead    = sorted.filter(function(r) { return r.to >= today; });
+    var past     = sorted.filter(function(r) { return r.to < today; }).reverse();
+    var hidden   = showAllPast ? 0 : Math.max(past.length - CLOSED_PAST_SHOWN, 0);
+    var shown    = ahead.concat(past.slice(0, past.length - hidden));
+    closedDatesList.innerHTML = shown.map(function(r) {
+      var when = r.to < today ? 'Past' : r.from <= today ? 'Closed now' : 'Coming up';
+      return '<div class="fc-row' + (r.to < today ? ' past' : '') + '">' +
+        '<div><div class="fc-name">' + closureLabel(r) + '</div>' +
+        '<div class="item-price">' + plural(closureDays(r), 'day') + ' · ' + when + '</div></div>' +
+        '<button class="sm-btn danger" data-from="' + r.from + '" data-to="' + r.to + '">Remove</button>' +
+      '</div>';
+    }).join('') + (hidden ? '<div class="fc-row"><button class="sm-btn" id="closedShowAll">Show ' + plural(hidden, 'earlier closure') + '</button></div>' : '');
+  }
+
+  function saveClosedDates(next, done) {
+    savingDates = closedAddBtn.disabled = true;
+    api('PATCH', '/admin/settings', { closed_dates: next }).then(function(d) {
+      closedDates = d.settings.closed_dates;
+      renderClosedDates();
+      if (done) done();
+    }).catch(function(err) {
+      flashMsg(closedDatesMsg, 'msg err', err.message, 6000);
+    }).finally(function() {
+      savingDates = closedAddBtn.disabled = false;
+    });
+  }
+
+  closedFrom.addEventListener('change', function() {
+    closedTo.min = closedFrom.value;
+    if (closedTo.value && closedTo.value < closedFrom.value) closedTo.value = '';
+  });
+
+  closedAddBtn.addEventListener('click', function() {
+    var r = { from: closedFrom.value, to: closedTo.value || closedFrom.value };
+    if (!r.from) { flashMsg(closedDatesMsg, 'msg err', 'Pick the first closed day.', 4000); return; }
+    if (r.to < r.from) { flashMsg(closedDatesMsg, 'msg err', 'The last day can’t be before the first.', 4000); return; }
+    saveClosedDates(closedDates.concat(r), function() {
+      closedFrom.value = closedTo.value = '';
+      closedTo.min = '';
+      flashMsg(closedDatesMsg, 'msg ok', 'Closed ' + closureLabel(r) + '.', 4000);
+    });
+  });
+
+  closedDatesList.addEventListener('click', function(e) {
+    var b = e.target.closest('button');
+    if (!b || savingDates) return;
+    if (b.id === 'closedShowAll') { showAllPast = true; renderClosedDates(); return; }
+    var from = b.getAttribute('data-from');
+    var to   = b.getAttribute('data-to');
+    if (!confirm('Remove the closure for ' + closureLabel({ from: from, to: to }) + '? Those days will count as open again.')) return;
+    saveClosedDates(closedDates.filter(function(r) { return r.from !== from || r.to !== to; }));
+  });
+
   // ── Weather ─────────────────────────────────────────────────────────────────
 
   var WX_MIN_DAYS  = 5;    // days needed on each side of a comparison
   var WX_MIN_BAND  = 3;    // days a temperature band needs before it's charted
   var WX_MIN_UNITS = 10;   // units an item needs to have sold to be compared
   var wxTempChart  = barChart(document.getElementById('wxTempChart'), document.getElementById('wxTempReadout'));
-  // Rainy vs dry orders a day (-0.3 = 30% fewer), once there's enough to say:
-  // the same-weekday figure when there is one, as it's the fairer of the two.
+  // Orders on rainy days against dry days of the same weekday (-0.3 = 30%
+  // fewer), once there's enough to say.
   var rainEffect   = null;
 
   function wxIcon(short) {
@@ -1253,9 +1366,12 @@ router.get('/', (req, res) => {
     return '<span class="chg' + (pct > 0 ? ' up' : pct < 0 ? ' down' : '') + '">' + (pct > 0 ? '+' : pct < 0 ? '−' : '') + Math.abs(pct) + '%</span>';
   }
 
-  function moreOrFewer(effect, what) {
+  // "12% fewer orders than <than>", or "about as many orders as <than>"
+  // within 5%.
+  function vs(effect, what, than) {
     var pct = Math.round(effect * 100);
-    return Math.abs(pct) < 5 ? 'about the same ' + what : Math.abs(pct) + '% ' + (pct < 0 ? 'fewer ' : 'more ') + what;
+    return Math.abs(pct) < 5 ? 'about as many ' + what + ' as ' + than
+      : Math.abs(pct) + '% ' + (pct < 0 ? 'fewer ' : 'more ') + what + ' than ' + than;
   }
 
   // The Store card's line saying where weather comes from.
@@ -1276,7 +1392,8 @@ router.get('/', (req, res) => {
     renderWeatherPlace(w.location);
     var since = w.recorded_since && dayDate(w.recorded_since).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
     document.getElementById('wxHint').textContent = !since ? 'Recording the past week’s weather from ' + w.location.station + '…'
-      : 'Covers the ' + plural(w.rain.dry.days + w.rain.wet.days, closed.length ? 'open day' : 'day') + ' recorded since ' + since + '.';
+      : 'Covers the ' + plural(w.rain.dry_days + w.rain.wet_days, closed.any ? 'open day' : 'day') + ' recorded since ' + since + '. ' +
+        'Each day is compared with days on the same weekday, so a busy Friday isn’t put down to the weather.';
     renderRecentWeather(w.recent);
     renderRain(w);
     renderTempBands(w.bands);
@@ -1303,42 +1420,39 @@ router.get('/', (req, res) => {
     }).join('');
   }
 
+  // Rainy days against dry days of the same weekday (only weekdays with at
+  // least w.min_same_weekday dry days count), once enough rainy days match.
   function renderRain(w) {
-    var dry = w.rain.dry;
-    var wet = w.rain.wet;
-    var sw  = w.same_weekday;
+    var r = w.rain;
+    var c = r.compared;
     var html;
-    function row(label, g) {
-      return '<li><span>' + label + '</span><span class="num">' + (g.orders / g.days).toFixed(1) + ' orders a day · ' + plural(g.days, 'day') + '</span></li>';
+    function row(label, perDay) {
+      return '<li><span>' + label + '</span><span class="num">' + perDay.toFixed(1) + ' orders a day</span></li>';
     }
-    if (dry.days >= WX_MIN_DAYS && wet.days >= WX_MIN_DAYS && dry.orders) {
-      rainEffect = (wet.orders / wet.days) / (dry.orders / dry.days) - 1;
-      html = '<ul class="wx-list">' + row('☀️ Dry days', dry) + row('🌧️ Rainy days', wet) + '</ul>' +
-        '<p class="wx-verdict">Rainy days average ' + moreOrFewer(rainEffect, 'orders') + '.</p>';
-      // Rainy Fridays against dry Fridays and so on, so the weekdays the rain
-      // happened to fall on don't skew it.
-      if (sw.rainy_days >= WX_MIN_DAYS && sw.expected) {
-        rainEffect = sw.orders / sw.expected - 1;
-        html += '<p class="wx-sub">Against dry days of the same weekday, it&rsquo;s ' + moreOrFewer(rainEffect, 'orders') +
-          ' (' + plural(sw.rainy_days, 'rainy day') + ' compared).</p>';
-      } else {
-        html += '<p class="wx-sub">Comparing rainy days with dry days of the same weekday shows once ' + WX_MIN_DAYS +
-          ' rainy days have a dry match (' + sw.rainy_days + ' so far).</p>';
-      }
+    if (c.days >= WX_MIN_DAYS && c.expected) {
+      rainEffect = c.actual / c.expected - 1;
+      html = '<ul class="wx-list">' +
+          row('🌧️ Rainy days', c.actual / c.days) +
+          row('☀️ Dry days', c.expected / c.days) +
+        '</ul>' +
+        '<p class="wx-verdict">Rainy days average ' + vs(rainEffect, 'orders', 'dry days of the same weekday') + '.</p>' +
+        '<p class="wx-sub">From ' + plural(c.days, 'rainy day') + ' and the ' + plural(c.base_days, 'dry day') + ' on the same weekdays.</p>';
     } else {
-      html = '<p class="empty">So far ' + plural(dry.days, 'dry day') + ' and ' + plural(wet.days, 'rainy day') +
-        '. They&rsquo;re compared once there are ' + WX_MIN_DAYS + ' of each.</p>';
+      html = '<p class="empty">So far ' + plural(r.dry_days, 'dry day') + ' and ' + plural(r.wet_days, 'rainy day') + '. ' +
+        'They&rsquo;re compared once ' + WX_MIN_DAYS + ' rainy days fall on a weekday with at least ' + w.min_same_weekday +
+        ' dry days to compare with (' + c.days + ' so far).</p>';
     }
     document.getElementById('wxRain').innerHTML = html + '<p class="hint" style="margin:0.6rem 0 0">Rainy means rain or snow in at least ' +
       w.rainy_hours + ' hours between ' + hour12(w.daytime[0]) + ' and ' + hour12(w.daytime[1]) + '.</p>';
   }
 
-  // Each item's units a day in rain vs dry, and on warmer vs cooler days,
-  // once it has sold enough and has enough days on both sides.
+  // Each item's units on rainy days against dry days of the same weekday, and
+  // on warmer days against cooler ones, once it has sold enough and enough
+  // days have a match.
   function renderWeatherItems(w) {
-    function ready(a, b) { return a.days >= WX_MIN_DAYS && b.days >= WX_MIN_DAYS && b.units > 0; }
+    function ready(g) { return g.days >= WX_MIN_DAYS && g.expected > 0; }
     var rows = w.items.filter(function(it) {
-      return it.units >= WX_MIN_UNITS && (ready(it.wet, it.dry) || ready(it.warm, it.cool));
+      return it.units >= WX_MIN_UNITS && (ready(it.wet) || ready(it.warm));
     });
     document.getElementById('wxItemsBox').hidden = !rows.length;
     if (!rows.length) return;
@@ -1346,40 +1460,44 @@ router.get('/', (req, res) => {
     // Call out the biggest swing, if it's a real one.
     var top = null;
     rows.forEach(function(it) {
-      [['wet', 'dry', 'on rainy days'], ['warm', 'cool', 'on days of ' + w.warm_from + '°F or more']].forEach(function(c) {
-        if (!ready(it[c[0]], it[c[1]])) return;
-        var e = (it[c[0]].units / it[c[0]].days) / (it[c[1]].units / it[c[1]].days) - 1;
-        if (Math.abs(e) >= 0.15 && (!top || Math.abs(e) > Math.abs(top.e))) top = { name: it.name, e: e, when: c[2] };
+      [['wet', 'on rainy days'], ['warm', 'on days of ' + w.warm_from + '°F or more']].forEach(function(c) {
+        var g = it[c[0]];
+        if (!ready(g)) return;
+        var e = g.actual / g.expected - 1;
+        if (Math.abs(e) >= 0.15 && (!top || Math.abs(e) > Math.abs(top.e))) top = { name: it.name, e: e, when: c[1] };
       });
     });
 
-    function cell(a, b) { return ready(a, b) ? pctChange(a.units / a.days, b.units / b.days) : '<span class="chg">—</span>'; }
+    function cell(g) { return ready(g) ? pctChange(g.actual, g.expected) : '<span class="chg">—</span>'; }
     document.getElementById('wxItems').innerHTML =
       (top ? '<p class="wx-verdict" style="margin:0 0 0.6rem">' + escapeAttr(top.name) + ' sells ' + Math.round(Math.abs(top.e) * 100) + '% ' +
         (top.e < 0 ? 'less ' : 'more ') + top.when + '.</p>' : '') +
       '<div class="wx-items head"><span></span><span>Rain</span><span>' + w.warm_from + '°F+</span></div>' +
       rows.map(function(it) {
-        return '<div class="wx-items"><span>' + escapeAttr(it.name) + '</span>' + cell(it.wet, it.dry) + cell(it.warm, it.cool) + '</div>';
+        return '<div class="wx-items"><span>' + escapeAttr(it.name) + '</span>' + cell(it.wet) + cell(it.warm) + '</div>';
       }).join('') +
-      '<p class="hint" style="margin:0.6rem 0 0">Units sold a day on rainy days against dry ones, and on days reaching ' + w.warm_from +
-      '°F (the warmer half of days recorded) against cooler ones. Each item counts from its first sale.</p>';
+      '<p class="hint" style="margin:0.6rem 0 0">Units sold on rainy days against dry days of the same weekday, and on days reaching ' +
+      w.warm_from + '°F (the warmer half of days recorded) against cooler days of the same weekday. Each item counts from its first sale.</p>';
   }
 
+  // Each band of daily highs as orders against the usual for the weekday
+  // (each day against the other days on its weekday), so 1.1 = 10% more.
   function renderTempBands(allBands) {
     var tempBox = document.getElementById('wxTempBox');
-    var bands = allBands.filter(function(b) { return b.days >= WX_MIN_BAND; });
+    var bands = allBands.filter(function(b) { return b.days >= WX_MIN_BAND && b.expected > 0; });
     tempBox.hidden = bands.length < 2;
     if (bands.length < 2) return;
-    var avg  = bands.map(function(b) { return b.orders / b.days; });
-    var peak = avg.reduce(function(p, v, i) { return v > avg[p] ? i : p; }, 0);
+    var ratio = bands.map(function(b) { return b.orders / b.expected; });
+    var peak  = ratio.reduce(function(p, v, i) { return v > ratio[p] ? i : p; }, 0);
+    var usual = 'usual for the weekday';
     wxTempChart.render(bands.map(function(b, i) {
       return {
-        value:   avg[i],
+        value:   ratio[i],
         strong:  i === peak,
         label:   bandLabel(b),
-        readout: 'H' + bandName(b).slice(1) + ': ' + avg[i].toFixed(1) + ' orders a day over ' + plural(b.days, 'day'),
+        readout: 'H' + bandName(b).slice(1) + ': ' + vs(ratio[i] - 1, 'orders', usual) + ' · ' + plural(b.days, 'day'),
       };
-    }), 'Busiest with ' + bandName(bands[peak]) + ', ' + avg[peak].toFixed(1) + ' orders a day');
+    }), 'Busiest with ' + bandName(bands[peak]) + ': ' + vs(ratio[peak] - 1, 'orders', usual));
   }
 
   // The next five days on the Weather view, and a line on the restock
@@ -1387,18 +1505,19 @@ router.get('/', (req, res) => {
   // open day.
   function renderWeatherStrip(w, closed) {
     var days = (w.forecast || []).slice(0, 5);
+    function shut(d) { return closed.days.indexOf(d.dow) !== -1 || closed.dates.indexOf(d.date) !== -1; }
     document.getElementById('wxForecastCard').hidden = !days.length;
     document.getElementById('wxStrip').innerHTML = days.map(function(d) {
-      var shut = closed.indexOf(d.dow) !== -1;
-      return '<div class="wx-day' + (shut ? ' closed' : '') + '" title="' + escapeAttr(d.short) + '">' +
+      var isShut = shut(d);
+      return '<div class="wx-day' + (isShut ? ' closed' : '') + '" title="' + escapeAttr(d.short) + '">' +
         '<b>' + (d.is_today ? 'Today' : DOW_SHORT[d.dow - 1]) + '</b>' +
         '<span class="wx-icon" aria-hidden="true">' + wxIcon(d.short) + '</span>' +
         '<span class="wx-temp">' + d.temp_f + '°</span>' +
-        '<span class="wx-rain' + (shut || d.rain_chance < 20 ? ' dry' : '') + '">' + (shut ? 'Closed' : d.rain_chance + '%') + '</span>' +
+        '<span class="wx-rain' + (isShut || d.rain_chance < 20 ? ' dry' : '') + '">' + (isShut ? 'Closed' : d.rain_chance + '%') + '</span>' +
       '</div>';
     }).join('');
 
-    var rainy = days.filter(function(d) { return closed.indexOf(d.dow) === -1 && d.rain_chance >= 50; });
+    var rainy = days.filter(function(d) { return !shut(d) && d.rain_chance >= 50; });
     var note  = '';
     if (rainy.length && rainEffect !== null && Math.abs(rainEffect) >= 0.1) {
       var pct = Math.round(Math.abs(rainEffect) * 100);
@@ -2281,6 +2400,7 @@ router.get('/', (req, res) => {
       renderOrders();
       renderLatestOrders();
       if (!savingDays) { closedDays = d.settings.closed_days; renderOpenDays(); }
+      if (!savingDates) { closedDates = d.settings.closed_dates; renderClosedDates(); }
       renderWeatherPlace(d.settings.weather_location);
     }).catch(function() {});
   }
@@ -2439,10 +2559,11 @@ router.get('/stats', requireAdmin, async (req, res) => {
 router.get('/insights', requireAdmin, async (req, res) => {
   const days = req.query.range === 'all' ? null : req.query.range === '7' ? 7 : 30;
   try {
-    const { timezone, closed_days, weather_location } = await getSettings();
+    const settings = await getSettings();
+    const closed   = closures(settings);
     const [insights, weather] = await Promise.all([
-      getInsights(timezone, days, closed_days),
-      getWeatherInsights(weather_location, timezone, closed_days),
+      getInsights(settings.timezone, days, closed),
+      getWeatherInsights(settings.weather_location, settings.timezone, closed),
     ]);
     res.json({ ...insights, weather });
   } catch (err) {
@@ -2475,18 +2596,26 @@ router.get('/settings', requireAdmin, async (req, res) => {
   }
 });
 
+// closed_dates is the whole list of closed date ranges, [{ from, to }],
+// replacing the saved one.
 router.patch('/settings', requireAdmin, async (req, res) => {
   const { timezone, closed_days } = req.body || {};
-  if (timezone === undefined && closed_days === undefined) return res.status(400).json({ error: 'No valid fields to update' });
+  let closedDates = req.body && req.body.closed_dates;
+  if (timezone === undefined && closed_days === undefined && closedDates === undefined)
+    return res.status(400).json({ error: 'No valid fields to update' });
   if (timezone !== undefined && !US_TIMEZONES.some((tz) => tz.id === timezone)) return res.status(400).json({ error: 'Unsupported time zone' });
   if (closed_days !== undefined) {
     if (!Array.isArray(closed_days) || !closed_days.every((d) => Number.isInteger(d) && d >= 1 && d <= 7))
       return res.status(400).json({ error: 'closed_days must be weekday numbers from 1 (Monday) to 7 (Sunday)' });
     if (new Set(closed_days).size === 7) return res.status(400).json({ error: 'At least one day has to stay open' });
   }
+  if (closedDates !== undefined) {
+    try { closedDates = normalizeClosedDates(closedDates); } catch (err) { return res.status(400).json({ error: err.message }); }
+  }
   try {
     if (timezone !== undefined) await setSetting('timezone', timezone);
     if (closed_days !== undefined) await setSetting('closed_days', [...new Set(closed_days)].sort().join(','));
+    if (closedDates !== undefined) await setSetting('closed_dates', JSON.stringify(closedDates));
     res.json({ settings: await getSettings() });
   } catch (err) {
     res.status(500).json({ error: err.message });

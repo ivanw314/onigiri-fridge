@@ -22,6 +22,10 @@ const DEFAULTS = {
   // ISO weekdays (1 = Monday … 7 = Sunday) the fridge isn't in use. Insights
   // don't count them as days when averaging. Stored as e.g. "6,7".
   closed_days: [],
+  // One-off closures such as vacations and holidays, as store-local date
+  // ranges: [{ from: '2026-12-24', to: '2027-01-02' }], from <= to, both
+  // days closed. Treated like closed weekdays. Stored as JSON.
+  closed_dates: [],
   // Where the fridge is, for weather (see weather.js): zip (null when set
   // from coordinates), lat, lon, place, station, station_name, forecast_url.
   // Stored as JSON.
@@ -45,7 +49,7 @@ async function getSettings() {
   const settings = { ...DEFAULTS };
   for (const { key, value } of rows) {
     if (key === 'closed_days') settings.closed_days = value ? value.split(',').map(Number) : [];
-    else if (key === 'weather_location') settings.weather_location = JSON.parse(value);
+    else if (key === 'closed_dates' || key === 'weather_location') settings[key] = JSON.parse(value);
     else if (key in DEFAULTS) settings[key] = value;
   }
   return settings;
@@ -60,4 +64,64 @@ async function setSetting(key, value) {
   console.log(`[SETTINGS] ${key} → ${value}`);
 }
 
-module.exports = { US_TIMEZONES, initSettingsTable, getSettings, setSetting };
+// ── Closed days ───────────────────────────────────────────────────────────────
+
+const MAX_CLOSURE_DAYS = 366;   // longest single closed date range
+const MAX_CLOSURES     = 200;   // closed date ranges kept
+
+function isDay(s) {
+  if (typeof s !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const d = new Date(`${s}T00:00:00Z`);
+  return !isNaN(d) && d.toISOString().slice(0, 10) === s;   // rejects 2026-02-30
+}
+
+function daysBetween(from, to) {
+  return Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86400000);
+}
+
+// Checks closed date ranges from the admin panel, filling in a missing `to`
+// with `from` (a single day). Returns them cleaned up and sorted, or throws
+// with a message for the admin.
+function normalizeClosedDates(list) {
+  if (!Array.isArray(list)) throw new Error('closed_dates must be a list of { from, to } dates');
+  if (list.length > MAX_CLOSURES) throw new Error(`At most ${MAX_CLOSURES} closed date ranges can be saved`);
+  const seen = new Set();
+  const out = [];
+  for (const r of list) {
+    const from = r && r.from;
+    const to   = (r && r.to) || from;
+    if (!isDay(from) || !isDay(to)) throw new Error('Closed dates must be real dates written as YYYY-MM-DD');
+    if (to < from) throw new Error('A closure can’t end before it starts');
+    if (daysBetween(from, to) >= MAX_CLOSURE_DAYS) throw new Error(`A closure can be at most ${MAX_CLOSURE_DAYS} days long`);
+    if (seen.has(`${from} ${to}`)) continue;
+    seen.add(`${from} ${to}`);
+    out.push({ from, to });
+  }
+  return out.sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : a.to < b.to ? -1 : 1));
+}
+
+// The store's closures in the form the insights queries take: closed ISO
+// weekdays, and every closed date spelled out ('YYYY-MM-DD').
+function closures(settings) {
+  const dates = new Set();
+  for (const { from, to } of settings.closed_dates) {
+    const d = new Date(`${from}T00:00:00Z`);
+    for (let day = from; day <= to; day = d.toISOString().slice(0, 10)) {
+      dates.add(day);
+      d.setUTCDate(d.getUTCDate() + 1);
+    }
+  }
+  return { days: settings.closed_days, dates: [...dates].sort() };
+}
+
+// SQL that's true when the store-local day `d` (a date, or a timestamp at
+// local midnight) is open. $n is the closed weekdays and $n+1 the closed
+// dates, as closures() gives them.
+function openDaySql(d, n) {
+  return `(EXTRACT(ISODOW FROM ${d})::int <> ALL($${n}::int[]) AND ${d}::date <> ALL($${n + 1}::date[]))`;
+}
+
+module.exports = {
+  US_TIMEZONES, initSettingsTable, getSettings, setSetting,
+  normalizeClosedDates, closures, openDaySql,
+};

@@ -2,6 +2,7 @@
 const { v4: uuidv4 } = require('uuid');
 const { pool, isUuid } = require('./db');
 const { logActivity } = require('./activityLog');
+const { openDaySql } = require('./settingsStore');
 
 // SSE response objects — ephemeral by nature, stays in-memory
 const sseClients = new Map(); // order_id → Set<res>
@@ -422,23 +423,26 @@ async function getOrderStats(timezone) {
 // The window Insights' sell-outs cover, in days back from today.
 const SELLOUT_DAYS = 30;
 
-// How many calendar days from today it takes to get through openDays of
-// trading, stepping over closed weekdays (ISO numbers).
-function calendarDaysFor(openDays, todayDow, closedDays) {
-  if (!closedDays.length) return openDays;
+// How many calendar days from today ('YYYY-MM-DD') it takes to get through
+// openDays of trading, stepping over closed weekdays and dates.
+function calendarDaysFor(openDays, today, closed) {
+  if (!closed.days.length && !closed.dates.length) return openDays;
+  const closedDates = new Set(closed.dates);
+  const d = new Date(`${today}T00:00:00Z`);
   let left = openDays;
   let days = 0;
-  for (let dow = todayDow; days < 60; dow = (dow % 7) + 1, days++) {
-    if (closedDays.includes(dow)) continue;
+  for (; days < 60; days++, d.setUTCDate(d.getUTCDate() + 1)) {
+    if (closed.days.includes(d.getUTCDay() || 7) || closedDates.has(d.toISOString().slice(0, 10))) continue;
     if (left <= 1) return days + left;
     left -= 1;
   }
   return days + left;   // far enough out that the exact figure doesn't matter
 }
 
-// closedDays: ISO weekdays the fridge isn't in use. They aren't counted as
-// days in any average, though a sale made on one still counts in the totals.
-async function getInsights(timezone, days, closedDays = []) {
+// closed: the days the fridge isn't in use, as settingsStore's closures()
+// gives them (closed weekdays and closed dates). They aren't counted as days
+// in any average, though a sale made on one still counts in the totals.
+async function getInsights(timezone, days, closed = { days: [], dates: [] }) {
   // Every range query takes both parameters, with days NULL meaning no lower
   // bound, so the all-time case runs the same SQL.
   const today   = `date_trunc('day', NOW() AT TIME ZONE $1)`;
@@ -482,16 +486,16 @@ async function getInsights(timezone, days, closedDays = []) {
     ),
     // How many of each weekday the range covers, counted from the first sale
     // when that's later, so averages aren't diluted by days before launch.
-    // Closed weekdays aren't counted at all.
+    // Closed days aren't counted at all.
     pool.query(
       `SELECT EXTRACT(ISODOW FROM d)::int AS dow, COUNT(*) AS days
        FROM (SELECT date_trunc('day', MIN(created_at) AT TIME ZONE $1) AS first_day
              FROM orders WHERE status = 'complete') f,
             generate_series(CASE WHEN $2::int IS NULL THEN f.first_day ELSE GREATEST(${start}, f.first_day) END,
                             ${today}, INTERVAL '1 day') AS d
-       WHERE EXTRACT(ISODOW FROM d)::int <> ALL($3::int[])
+       WHERE ${openDaySql('d', 3)}
        GROUP BY 1`,
-      [...params, closedDays]
+      [...params, closed.days, closed.dates]
     ),
     pool.query(
       `SELECT oi.item_name, SUM(oi.quantity) AS quantity,
@@ -528,15 +532,15 @@ async function getInsights(timezone, days, closedDays = []) {
       [timezone]
     ),
     // That window's length, how many of its days were open, and today's
-    // weekday for turning open days of stock back into calendar days.
+    // date for turning open days of stock back into calendar days.
     pool.query(
       `SELECT COUNT(*) AS days,
-              COUNT(*) FILTER (WHERE EXTRACT(ISODOW FROM d)::int <> ALL($2::int[])) AS open_days,
-              EXTRACT(ISODOW FROM ${today})::int AS today_dow
+              COUNT(*) FILTER (WHERE ${openDaySql('d', 2)}) AS open_days,
+              to_char(${today}, 'YYYY-MM-DD') AS today
        FROM (SELECT date_trunc('day', MIN(created_at) AT TIME ZONE $1) AS first_day
              FROM orders WHERE status = 'complete') f,
             generate_series(GREATEST(${today} - INTERVAL '13 days', f.first_day), ${today}, INTERVAL '1 day') AS d`,
-      [timezone, closedDays]
+      [timezone, closed.days, closed.dates]
     ),
     // The same number of days just before the range, cut off at the same
     // time of day, to compare against. Not for all time.
@@ -553,13 +557,13 @@ async function getInsights(timezone, days, closedDays = []) {
     // Its open days, and whether sales had started by then. A comparison
     // against a stretch from before launch would mean nothing.
     days === null ? null : pool.query(
-      `SELECT COUNT(*) FILTER (WHERE EXTRACT(ISODOW FROM d)::int <> ALL($3::int[])) AS open_days,
+      `SELECT COUNT(*) FILTER (WHERE ${openDaySql('d', 3)}) AS open_days,
               MIN(f.first_day) <= MIN(d) AS covered
        FROM (SELECT date_trunc('day', MIN(created_at) AT TIME ZONE $1) AS first_day
              FROM orders WHERE status = 'complete') f,
             generate_series(${start} - INTERVAL '1 day' * $2::int, ${today} - INTERVAL '1 day' * $2::int,
                             INTERVAL '1 day') AS d`,
-      [...params, closedDays]
+      [...params, closed.days, closed.dates]
     ),
     // Each open day of the last SELLOUT_DAYS an item sold out, or spent
     // entirely sold out (a sell-out that carried over from an earlier day
@@ -574,7 +578,7 @@ async function getInsights(timezone, days, closedDays = []) {
               generate_series(date_trunc('day', s.started_at AT TIME ZONE $1),
                               date_trunc('day', COALESCE(s.ended_at, NOW()) AT TIME ZONE $1), INTERVAL '1 day') AS d
          WHERE ($2::int IS NULL OR d >= ${start})
-           AND EXTRACT(ISODOW FROM d)::int <> ALL($3::int[])
+           AND ${openDaySql('d', 3)}
            AND (d = date_trunc('day', s.started_at AT TIME ZONE $1)
                 OR COALESCE(s.ended_at, NOW()) AT TIME ZONE $1 >= LEAST(d + INTERVAL '1 day', NOW() AT TIME ZONE $1))
        )
@@ -586,12 +590,12 @@ async function getInsights(timezone, days, closedDays = []) {
        FROM out_days o LEFT JOIN items i ON i.id = o.item_id
        GROUP BY o.item_id, i.name
        ORDER BY COUNT(DISTINCT o.d) DESC, 1`,
-      [timezone, SELLOUT_DAYS, closedDays]
+      [timezone, SELLOUT_DAYS, closed.days, closed.dates]
     ),
     // The open days in that window that sell-outs were tracked for: tracking
     // started with this feature, so at first it's only partly covered.
     pool.query(
-      `SELECT COUNT(*) FILTER (WHERE EXTRACT(ISODOW FROM d)::int <> ALL($3::int[])) AS open_days,
+      `SELECT COUNT(*) FILTER (WHERE ${openDaySql('d', 3)}) AS open_days,
               to_char(MIN(t.since_day), 'YYYY-MM-DD') AS since,
               MIN(t.since_day) > COALESCE(${start}, MIN(f.first_day)) AS partial
        FROM (SELECT date_trunc('day', value::timestamptz AT TIME ZONE $1) AS since_day
@@ -599,7 +603,7 @@ async function getInsights(timezone, days, closedDays = []) {
             (SELECT date_trunc('day', MIN(created_at) AT TIME ZONE $1) AS first_day
              FROM orders WHERE status = 'complete') f,
             generate_series(GREATEST(t.since_day, f.first_day, ${start}), ${today}, INTERVAL '1 day') AS d`,
-      [timezone, SELLOUT_DAYS, closedDays]
+      [timezone, SELLOUT_DAYS, closed.days, closed.dates]
     ),
   ]);
 
@@ -624,11 +628,11 @@ async function getInsights(timezone, days, closedDays = []) {
 
   const windowDays = n(windowQ.rows[0].days) || 14;
   const openDays   = n(windowQ.rows[0].open_days);
-  const todayDow   = n(windowQ.rows[0].today_dow);
+  const todayDate  = windowQ.rows[0].today;
   const tracked    = trackedQ.rows[0];
 
   return {
-    range: { days, days_counted: daysCounted, closed_days: closedDays },
+    range: { days, days_counted: daysCounted, closed_days: closed.days, closed_dates: closed.dates },
     summary: {
       orders,
       items,
@@ -671,7 +675,7 @@ async function getInsights(timezone, days, closedDays = []) {
       })),
     },
     // per_day is per open day. days_left counts calendar days, so a closed
-    // weekend in between pushes it out; open_days_left doesn't.
+    // weekend or vacation in between pushes it out; open_days_left doesn't.
     forecast: {
       window_days: windowDays,
       open_days:   openDays,
@@ -682,7 +686,7 @@ async function getInsights(timezone, days, closedDays = []) {
         return {
           id: r.id, name: r.name, stock: r.stock, sold, per_day: perDay,
           open_days_left: openLeft,
-          days_left:      openLeft === null ? null : calendarDaysFor(openLeft, todayDow, closedDays),
+          days_left:      openLeft === null ? null : calendarDaysFor(openLeft, todayDate, closed),
         };
       }),
     },
