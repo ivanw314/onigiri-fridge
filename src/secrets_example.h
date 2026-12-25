@@ -4,10 +4,11 @@
 // On first boot, the device creates a "FridgeSetup" AP for provisioning.
 // WIFI_SSID and WIFI_PASS are no longer needed here.
 
-// HiveMQ
-const char* MQTT_HOST = "YOUR_HIVEMQ_CLUSTER.s1.eu.hivemq.cloud";
-const char* MQTT_USER = "YOUR_HIVEMQ_USERNAME";
-const char* MQTT_PASS = "YOUR_HIVEMQ_PASSWORD";
+// Default MQTT broker (port 8883). Used until the admin panel moves the
+// fridge to another broker; that one is saved in NVS and wins from then on.
+const char* MQTT_HOST = "YOUR_BROKER_HOST";
+const char* MQTT_USER = "YOUR_FRIDGE_USERNAME";
+const char* MQTT_PASS = "YOUR_FRIDGE_PASSWORD";
 
 // Device
 const char* DEVICE_ID     = "onigiri";

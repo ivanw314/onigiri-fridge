@@ -12,7 +12,7 @@ An ESP32-controlled, WiFi-connected mini fridge for unattended vending. Customer
 6. If the door is never opened within 60s, the device reports `unlock_timeout`; the backend refunds the payment automatically and reverses the stock decrement.
 7. The customer's browser (`/thank-you`) shows live status throughout via Server-Sent Events.
 
-Every backend → device command (`unlock`, `lock`, `reboot`, `wifi_update`, `wifi_reset`, `ota`) is HMAC-SHA256 signed with a shared device secret, timestamp-checked (±30s, once NTP has synced), and nonce-checked (replay protection) by the firmware before it's executed.
+Every backend → device command (`unlock`, `lock`, `reboot`, `wifi_update`, `wifi_reset`, `ota`, `mqtt_update`, `mqtt_confirm`) is HMAC-SHA256 signed with a shared device secret, timestamp-checked (±30s, once NTP has synced), and nonce-checked (replay protection) by the firmware before it's executed.
 
 ## Hardware
 
@@ -74,8 +74,9 @@ The relay switches the 12V supply line itself rather than pulling a trigger wire
 - **Command authentication** (`onMqttMessage` → `verifyHMAC`) — every incoming command needs a timestamp within 30s of the device's NTP-synced clock, an unseen nonce (8-entry ring buffer), and a valid HMAC-SHA256 signature over the canonical (alphabetically sorted) JSON keys, computed with `DEVICE_SECRET`. Any failure publishes `auth_failed` and drops the command.
 - **OTA updates** — the `ota` command triggers a lock-and-flush sequence: the device locks, publishes `ota_start`, cleanly disconnects, downloads and flashes the given URL, then reboots. On failure it reconnects and publishes `ota_failed`.
 - **Heartbeat** — `online` published (retained) every 30s; MQTT's Last Will publishes `offline` on an ungraceful disconnect.
-- **Serial debug console** (115200 baud) — `u` triggers a manual unlock, `r` clears WiFi credentials and reboots into setup mode. Logs are prefixed by subsystem: `[LOCK]`, `[WIFI]`, `[MQTT]`, `[DOOR]`, `[CMD]`, `[AUTH]`, `[OTA]`, `[SNTP]`.
-- **`src/secrets.h`** (gitignored — copy from `src/secrets_example.h`): `MQTT_HOST`, `MQTT_USER`, `MQTT_PASS`, `DEVICE_ID`, `DEVICE_SECRET`.
+- **Serial debug console** (115200 baud) — `u` triggers a manual unlock, `r` clears WiFi credentials and reboots into setup mode, `m` forgets the saved MQTT broker and reboots onto the one in `secrets.h` (reflashing alone keeps NVS, so the saved broker would stay). Logs are prefixed by subsystem: `[LOCK]`, `[WIFI]`, `[MQTT]`, `[DOOR]`, `[CMD]`, `[AUTH]`, `[OTA]`, `[SNTP]`.
+- **MQTT broker, changeable from the admin panel** — the broker's host, port and login live in NVS (namespace `"mqtt"`); `secrets.h` is only the default until one is saved. Device → MQTT broker → *Move to another broker* tests the new logins from the server, then sends a signed `mqtt_update`. The fridge saves the settings as a candidate, reboots onto them once (`mqtt_trial`), and keeps them only when the server answers `mqtt_confirm` through the new broker within 2 minutes (`mqtt_updated`). If it can't connect within 90s, isn't confirmed, or reboots for any other reason first, it boots back onto the previous settings and reports `mqtt_update_failed` with the reason. The server listens on both brokers during the move and saves the new one in the `settings` table once the fridge has kept it.
+- **`src/secrets.h`** (gitignored — copy from `src/secrets_example.h`): `MQTT_HOST`, `MQTT_USER`, `MQTT_PASS` (the default broker), `DEVICE_ID`, `DEVICE_SECRET`.
 
 ### Build & Flash
 
@@ -91,7 +92,7 @@ Upload/monitor ports default to `/dev/tty.usbserial-0001` in [platformio.ini](pl
 
 ## Backend (`backend/`)
 
-Node.js/Express on Railway. HiveMQ Cloud (MQTT over TLS), Postgres, Square Payments.
+Node.js/Express on Railway. MQTT over TLS (the broker saved by the admin panel's broker move, else the `HIVEMQ_*` env vars, named for the broker this started on), Postgres, Square Payments.
 
 | File | Responsibility |
 |------|-----------------|
@@ -99,7 +100,7 @@ Node.js/Express on Railway. HiveMQ Cloud (MQTT over TLS), Postgres, Square Payme
 | `src/db.js` | Shared Postgres connection pool |
 | `src/orderStore.js` | Orders + order_items (cart line items) CRUD, stats, Square-event dedup, SSE client registry |
 | `src/itemStore.js` | Items catalog + categories CRUD, atomic multi-item stock decrement/restore |
-| `src/mqttClient.js` | HiveMQ connection, HMAC command signing/publishing, device heartbeat + online/offline tracking |
+| `src/mqttClient.js` | MQTT broker connection(s) and the admin-panel broker move, HMAC command signing/publishing, device heartbeat + online/offline tracking |
 | `src/activityLog.js` | `activity_log` table — permanent history of order steps, payments, refunds, admin actions and fridge events |
 | `src/square.js` | Square payment links, order lookup, refunds |
 | `src/settingsStore.js` | Store-wide admin settings (time zone, closed weekdays and dates, weather location) |
@@ -146,7 +147,7 @@ Anything that restarts the controller (Reboot, WiFi update or reset, OTA) marks 
 
 ### Environment variables
 
-See [`backend/.env.example`](backend/.env.example) for the full annotated list — server/database/HiveMQ/Square/admin secrets, plus `ITEM_NAME` / `ITEM_PRICE_CENTS` (legacy catalog-seed + fallback only), the optional `STORE_NAME`, and the optional `WEATHER_CONTACT` (contact details sent to the National Weather Service in the User-Agent, as they request).
+See [`backend/.env.example`](backend/.env.example) for the full annotated list — server/database/MQTT/Square/admin secrets, plus `ITEM_NAME` / `ITEM_PRICE_CENTS` (legacy catalog-seed + fallback only), the optional `STORE_NAME`, and the optional `WEATHER_CONTACT` (contact details sent to the National Weather Service in the User-Agent, as they request).
 
 ## Repository Structure
 
@@ -164,7 +165,7 @@ onigiri-fridge-phase1/
 │   │   ├── db.js                # Shared Postgres pool
 │   │   ├── orderStore.js        # Orders: CRUD, stats, event dedup, SSE registry
 │   │   ├── itemStore.js         # Items catalog: CRUD, stock decrement/restore
-│   │   ├── mqttClient.js        # HiveMQ connection, HMAC signing, event tracking
+│   │   ├── mqttClient.js        # MQTT connection, HMAC signing, event tracking
 │   │   ├── square.js            # Payment links, order lookup, refunds
 │   │   └── routes/
 │   │       ├── buy.js           # GET /buy/:device_id — item picker + checkout

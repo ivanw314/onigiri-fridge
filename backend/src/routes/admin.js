@@ -2,7 +2,7 @@
 const { Router } = require('express');
 const {
   publishOTA, publishLock, publishAdminUnlock, publishReboot, publishWifiUpdate, publishWifiReset,
-  isDeviceOnline, getDeviceLastSeen, getDeviceWifiInfo,
+  isDeviceOnline, getDeviceLastSeen, getDeviceWifiInfo, startBrokerMove, getBrokerStatus,
 } = require('../mqttClient');
 const { logActivity, getOrderActivity, getRecentActivity } = require('../activityLog');
 const {
@@ -595,6 +595,29 @@ router.get('/', (req, res) => {
         <p class="msg" id="otaMsg"></p>
       </div>
 
+      <div class="card" id="brokerCard">
+        <h2>MQTT broker</h2>
+        <dl class="kv">
+          <dt>In use</dt> <dd id="brokerInUse">&#x2014;</dd>
+        </dl>
+        <p class="msg" id="brokerMove"></p>
+        <button class="secondary" id="brokerOpenBtn" style="margin-top:0.75rem">Move to another broker</button>
+        <div id="brokerForm" hidden style="margin-top:0.75rem">
+          <p class="hint">The fridge restarts onto the new broker and keeps it only once the server reaches it there. If anything goes wrong it comes back to this one by itself, within about 5 minutes.</p>
+          <label class="field-label" for="brokerHost">New broker</label>
+          <input type="text" id="brokerHost" placeholder="Host, e.g. xxxx.emqxsl.com" autocomplete="off" autocapitalize="none" spellcheck="false">
+          <input type="number" id="brokerPort" placeholder="Port" value="8883" min="1" max="65535" inputmode="numeric">
+          <label class="field-label" for="brokerServerUser">Server&rsquo;s login</label>
+          <input type="text" id="brokerServerUser" placeholder="Username" autocomplete="off" autocapitalize="none" spellcheck="false">
+          <input type="password" id="brokerServerPass" placeholder="Password" autocomplete="new-password">
+          <label class="field-label" for="brokerFridgeUser">Fridge&rsquo;s login</label>
+          <input type="text" id="brokerFridgeUser" placeholder="Username" autocomplete="off" autocapitalize="none" spellcheck="false">
+          <input type="password" id="brokerFridgePass" placeholder="Password" autocomplete="new-password">
+          <button id="brokerBtn">Test logins &amp; move</button>
+          <p class="msg" id="brokerMsg"></p>
+        </div>
+      </div>
+
       <div class="card" id="storeCard">
         <h2>Store</h2>
         <h3 class="item-group-heading">Time zone</h3>
@@ -765,7 +788,7 @@ router.get('/', (req, res) => {
     items:    { every: 30000, run: function() { refreshCategories(); refreshItems(); } },
     orders:   { every: 30000, run: function() { refreshOrders(); } },
     insights: { every: 60000, run: function() { refreshInsights(); } },
-    device:   { every: 10000, run: function() { refreshEvents(); showStoreTime(); } },
+    device:   { every: 10000, run: function() { refreshEvents(); showStoreTime(); refreshBroker(); } },
   };
 
   var dashboardOn = false;
@@ -2173,7 +2196,8 @@ router.get('/', (req, res) => {
   // Wording and colour for activity log rows, shared by this tab's list and
   // each order's History. Admin actions get their own colour so it's easy to
   // spot who opened the fridge.
-  var ACTIVITY_RED   = ['refund_failed', 'unlock_failed', 'checkout_failed', 'auth_failed', 'ota_failed', 'offline', 'unlock_timeout'];
+  var ACTIVITY_RED   = ['refund_failed', 'unlock_failed', 'checkout_failed', 'auth_failed', 'ota_failed', 'offline', 'unlock_timeout',
+                        'mqtt_update_failed', 'broker_move_failed'];
   var ACTIVITY_AMBER = ['late_payment', 'out_of_stock', 'refund_issued', 'started', 'ota_start', 'rebooting', 'wifi_updating', 'wifi_reset'];
   var ACTIVITY_GREEN = ['paid', 'complete', 'unlocked', 'online', 'ota_complete'];
 
@@ -2217,6 +2241,12 @@ router.get('/', (req, res) => {
       case 'rebooting':          text = 'Fridge rebooting'; break;
       case 'wifi_updating':      text = 'Fridge switching WiFi network'; break;
       case 'wifi_reset':         text = 'Fridge WiFi erased &#x2014; in setup mode'; break;
+      case 'mqtt_updating':      text = 'Fridge restarting onto the new MQTT broker'; break;
+      case 'mqtt_trial':         text = 'Fridge reached the new MQTT broker &#x2014; confirming'; break;
+      case 'mqtt_updated':       text = 'Fridge kept the new MQTT broker'; break;
+      case 'mqtt_update_failed': text = 'Fridge couldn&#x2019;t use the new MQTT broker (' + escapeAttr(d.reason || 'no reason given') + ') &#x2014; back on the old one'; break;
+      case 'broker_moved':       text = 'Server and fridge moved to ' + escapeAttr(d.host); break;
+      case 'broker_move_failed': text = 'Move to ' + escapeAttr(d.host) + ' failed: ' + escapeAttr(d.error); break;
       case 'started':            text = 'Server restarted'; break;
       case 'admin_unlock':       text = 'Admin unlocked the fridge'; break;
       case 'admin_lock':         text = 'Admin locked the fridge'; break;
@@ -2224,6 +2254,7 @@ router.get('/', (req, res) => {
       case 'admin_wifi_update':  text = 'Admin changed WiFi to &#x201C;' + escapeAttr(d.ssid) + '&#x201D;'; break;
       case 'admin_wifi_reset':   text = 'Admin reset the fridge&#x2019;s WiFi'; break;
       case 'admin_ota':          text = 'Admin started a firmware update'; break;
+      case 'admin_broker_move':  text = 'Admin started moving to MQTT broker ' + escapeAttr(d.host); break;
       case 'order_deleted':      text = 'Admin deleted the order'; break;
       case 'orders_cleared':     text = 'Admin deleted all orders (' + d.count + ')'; break;
       default:                   text = escapeAttr(r.event).replace(/_/g, ' ');
@@ -2362,6 +2393,78 @@ router.get('/', (req, res) => {
       flashMsg(wifiResetMsg, 'msg err', e.message, 5000);
     }).finally(function() {
       wifiResetBtn.disabled = false;
+    });
+  });
+
+  // ── MQTT broker ─────────────────────────────────────────────────────────────
+
+  var brokerTimer  = null;
+  var BROKER_STEPS = {
+    testing:    'Testing the logins&#x2026;',
+    waiting:    'Fridge is restarting onto HOST&#x2026;',
+    confirming: 'Fridge reached HOST &#x2014; confirming&#x2026;',
+  };
+
+  // While a move is under way, checks every 3s instead of waiting for the
+  // Device tab's 10s poll.
+  function refreshBroker() {
+    api('GET', '/admin/broker').then(function(b) {
+      document.getElementById('brokerInUse').textContent = b.host
+        ? b.host + ':' + b.port + (b.source === 'env' ? ' (from Railway settings)' : '')
+        : '—';
+      var el = document.getElementById('brokerMove');
+      var m  = b.move;
+      var step = m && BROKER_STEPS[m.state];
+      if (!m) {
+        el.className = 'msg'; el.innerHTML = '';
+      } else if (step) {
+        el.className = 'msg'; el.innerHTML = step.replace('HOST', escapeAttr(m.host));
+      } else if (m.state === 'done') {
+        el.className = 'msg ok'; el.innerHTML = 'Moved to ' + escapeAttr(m.host) + ' ' + timeAgo(m.finished_at) + '.';
+      } else {
+        el.className = 'msg err'; el.innerHTML = 'Move to ' + escapeAttr(m.host) + ' failed: ' + escapeAttr(m.error);
+      }
+      document.getElementById('brokerBtn').disabled = !!step;
+      clearTimeout(brokerTimer);
+      if (step && activeTab === 'device') brokerTimer = setTimeout(refreshBroker, 3000);
+    }).catch(function() {});
+  }
+
+  document.getElementById('brokerOpenBtn').addEventListener('click', function() {
+    var form = document.getElementById('brokerForm');
+    form.hidden = !form.hidden;
+    this.textContent = form.hidden ? 'Move to another broker' : 'Cancel';
+  });
+
+  document.getElementById('brokerBtn').addEventListener('click', function() {
+    var btn = this;
+    var msg = document.getElementById('brokerMsg');
+    function field(id) { return document.getElementById(id).value.trim(); }
+    var body = {
+      host:             field('brokerHost'),
+      port:             Number(field('brokerPort')),
+      backend_username: field('brokerServerUser'),
+      backend_password: document.getElementById('brokerServerPass').value,
+      fridge_username:  field('brokerFridgeUser'),
+      fridge_password:  document.getElementById('brokerFridgePass').value,
+    };
+    if (!body.host || !body.port || !body.backend_username || !body.backend_password ||
+        !body.fridge_username || !body.fridge_password) {
+      flashMsg(msg, 'msg err', 'Fill in every field.', 4000);
+      return;
+    }
+    if (!confirm('Move the fridge and the server to ' + body.host + '? The fridge restarts and is offline for about a minute.')) return;
+    btn.disabled = true;
+    flashMsg(msg, 'msg', 'Testing the logins…', 0);
+    withRestartCheck('/admin/broker', body).then(function() {
+      document.getElementById('brokerServerPass').value = '';
+      document.getElementById('brokerFridgePass').value = '';
+      flashMsg(msg, 'msg ok', 'Both logins work. The fridge is restarting onto the new broker.', 6000);
+      refreshBroker();
+    }).catch(function(e) {
+      flashMsg(msg, 'msg err', e.message, 10000);
+      btn.disabled = false;
+      refreshBroker();
     });
   });
 
@@ -2542,6 +2645,71 @@ router.post('/wifi-reset', requireAdmin, async (req, res) => {
     res.json({ ok: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+router.get('/broker', requireAdmin, (req, res) => {
+  res.json(getBrokerStatus());
+});
+
+// Lengths keep the signed mqtt_update inside the fridge's 512-byte MQTT buffer.
+const BROKER_HOST = /^[a-z0-9.-]{1,100}$/;
+
+function versionAtLeast(version, min) {
+  const a = String(version).split('.').map(Number);
+  const b = min.split('.').map(Number);
+  for (let i = 0; i < b.length; i++) {
+    if ((a[i] || 0) !== b[i]) return (a[i] || 0) > b[i];
+  }
+  return true;
+}
+// Printable ASCII except " and \, so the signed command reads the same on
+// the fridge as on the server.
+const BROKER_LOGIN = /^[\x20\x21\x23-\x5b\x5d-\x7e]+$/;
+
+// Moves the fridge and the server to another MQTT broker; see "Broker move"
+// in mqttClient.js. Answers once both logins work and the fridge has been
+// told; GET /broker follows the rest.
+router.post('/broker', requireAdmin, async (req, res) => {
+  const b    = req.body || {};
+  const host = String(b.host || '').trim().toLowerCase();
+  const port = Number(b.port);
+  if (!BROKER_HOST.test(host)) {
+    return res.status(400).json({ error: 'Enter just the broker\'s host name, e.g. xxxx.emqxsl.com' });
+  }
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return res.status(400).json({ error: 'Port must be a number from 1 to 65535' });
+  }
+  const logins = [
+    ['Server username', b.backend_username, 63], ['Server password', b.backend_password, 100],
+    ['Fridge username', b.fridge_username,  63], ['Fridge password', b.fridge_password,  100],
+  ];
+  for (const [name, value, max] of logins) {
+    if (typeof value !== 'string' || !BROKER_LOGIN.test(value) || value.length > max) {
+      return res.status(400).json({
+        error: `${name}: up to ${max} letters, numbers or symbols, not " or \\`,
+      });
+    }
+  }
+  const device_id = DEVICE_ID();
+  if (!isDeviceOnline(device_id)) return res.status(503).json({ error: 'Device is offline' });
+  // Older firmware ignores mqtt_update, and the move would wait out its
+  // timeout. The version is only known once the fridge has booted since the
+  // server started, so an unknown one is let through.
+  const version = getDeviceWifiInfo(device_id)?.version;
+  if (version && !versionAtLeast(version, '1.1.0')) {
+    return res.status(400).json({ error: `The fridge runs firmware ${version}; moving brokers needs 1.1.0 or newer` });
+  }
+  try {
+    if (await refuseIfOrderInProgress(req, res, device_id)) return;
+    await logActivity({ device_id, source: 'admin', event: 'admin_broker_move', detail: { host, port } });
+    res.json(await startBrokerMove({
+      device_id, host, port,
+      backend: { username: b.backend_username, password: b.backend_password },
+      fridge:  { username: b.fridge_username,  password: b.fridge_password },
+    }));
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message });
   }
 });
 
