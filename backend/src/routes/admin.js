@@ -2,18 +2,19 @@
 const { Router } = require('express');
 const {
   publishOTA, publishLock, publishAdminUnlock, publishReboot, publishWifiUpdate, publishWifiReset,
-  isDeviceOnline, getDeviceLastSeen, getDeviceWifiInfo,
+  isDeviceOnline, getDeviceLastSeen, getDeviceWifiInfo, startBrokerMove, getBrokerStatus,
 } = require('../mqttClient');
 const { logActivity, getOrderActivity, getRecentActivity } = require('../activityLog');
 const {
-  getRecentOrders, getOrderStats, getInsights, getOrder, updateOrder, deleteOrder, deleteAllOrders,
-  getActiveOrderForDevice, getInProgressOrderForDevice,
+  getRecentOrders, getOrderStats, getInsights, getOrder, updateOrder, deleteOrder, deleteAllOrders, deleteTestOrders,
+  getActiveOrderForDevice, getInProgressOrderForDevice, cancelPendingTestOrders,
 } = require('../orderStore');
 const {
   getAllItems, getItem, createItem, updateItem, deleteItem, itemHasOrders, adjustStock,
   getCategories, getCategory, createCategory, renameCategory, moveCategory, deleteCategory,
 } = require('../itemStore');
-const { createRefund } = require('../square');
+const { createRefund, sandboxConfigured, sandboxWebhookUrl } = require('../square');
+const { getDevice, isTestOn, setTestMode, TEST_MODE_MINUTES } = require('../deviceStore');
 const { US_TIMEZONES, getSettings, setSetting, normalizeClosedDates, closures } = require('../settingsStore');
 const { setLocation, getWeatherInsights } = require('../weather');
 
@@ -314,6 +315,14 @@ router.get('/', (req, res) => {
     .badge.cancelled  { background: #f5f5f5; color: #666; }
     .badge.timed_out,
     .badge.refunded   { background: #fde8e8; color: #c00; }
+    .badge.test,
+    .test-pill        { background: #fff4d6; color: #6b4e00; }
+    .test-pill {
+      border-radius: 999px; padding: 0.25rem 0.6rem; font-size: 0.72rem; font-weight: 700;
+      white-space: nowrap; flex-shrink: 0; text-decoration: none;
+    }
+    .test-state { font-weight: 600; font-size: 0.92rem; margin-bottom: 0.75rem; }
+    .test-state.on { color: #6b4e00; }
     #loadMoreBtn { margin-top: 0.75rem; }
 
     /* Items */
@@ -384,6 +393,7 @@ router.get('/', (req, res) => {
         <div class="status-main" id="statusText">Checking&#x2026;</div>
         <div class="status-sub"  id="lastSeenText"></div>
       </div>
+      <a class="test-pill" id="testPill" href="#device" hidden>TEST</a>
       <button class="icon-btn" id="refreshBtn" title="Refresh" aria-label="Refresh">&#x21BB;</button>
     </div>
   </header>
@@ -580,6 +590,20 @@ router.get('/', (req, res) => {
         </dl>
       </div>
 
+      <div class="card" id="testCard">
+        <h2>Test mode</h2>
+        <p class="status-sub" style="margin:0 0 0.75rem">Sends this fridge&rsquo;s checkouts to Square&rsquo;s sandbox, so you can buy with the test card 4111 1111 1111 1111 (any expiry, CVV and ZIP) and nothing is charged. The fridge still unlocks, so anyone who scans the QR code while it&rsquo;s on can do the same. Test orders don&rsquo;t change stock or sales figures. Switches itself off after <span id="testMinutes">30</span> minutes.</p>
+        <p class="test-state" id="testState">Off</p>
+        <button id="testBtn">Turn on</button>
+        <p class="msg" id="testMsg"></p>
+        <p class="hint" id="testSetup" style="margin:0.75rem 0 0" hidden>Not set up yet: add SQUARE_SANDBOX_ACCESS_TOKEN, SQUARE_SANDBOX_LOCATION_ID and SQUARE_SANDBOX_WEBHOOK_SIGNATURE_KEY in Railway, from the Square Developer Dashboard (Sandbox).</p>
+        <h3 class="item-group-heading chart-heading">Sandbox webhook</h3>
+        <p class="status-sub" style="margin:0 0 0.4rem">In the Square Developer Dashboard, under Sandbox &rarr; Webhooks, subscribe to payment.updated at exactly:</p>
+        <p class="mono" id="testWebhookUrl">&#x2014;</p>
+        <button class="secondary" id="clearTestOrdersBtn" style="margin-top:1rem">Delete test orders</button>
+        <p class="msg" id="clearTestOrdersMsg"></p>
+      </div>
+
       <div class="card">
         <h2>Change WiFi network</h2>
         <input type="text"     id="wifiSsid" placeholder="Network name (SSID)" autocomplete="off">
@@ -593,6 +617,29 @@ router.get('/', (req, res) => {
         <input type="url" id="otaUrl" placeholder="https://github.com/.../firmware.bin">
         <button id="otaBtn">Push Update</button>
         <p class="msg" id="otaMsg"></p>
+      </div>
+
+      <div class="card" id="brokerCard">
+        <h2>MQTT broker</h2>
+        <dl class="kv">
+          <dt>In use</dt> <dd id="brokerInUse">&#x2014;</dd>
+        </dl>
+        <p class="msg" id="brokerMove"></p>
+        <button class="secondary" id="brokerOpenBtn" style="margin-top:0.75rem">Move to another broker</button>
+        <div id="brokerForm" hidden style="margin-top:0.75rem">
+          <p class="hint">The fridge restarts onto the new broker and keeps it only once the server reaches it there. If anything goes wrong it comes back to this one by itself, within about 5 minutes.</p>
+          <label class="field-label" for="brokerHost">New broker</label>
+          <input type="text" id="brokerHost" placeholder="Host, e.g. xxxx.emqxsl.com" autocomplete="off" autocapitalize="none" spellcheck="false">
+          <input type="number" id="brokerPort" placeholder="Port" value="8883" min="1" max="65535" inputmode="numeric">
+          <label class="field-label" for="brokerServerUser">Server&rsquo;s login</label>
+          <input type="text" id="brokerServerUser" placeholder="Username" autocomplete="off" autocapitalize="none" spellcheck="false">
+          <input type="password" id="brokerServerPass" placeholder="Password" autocomplete="new-password">
+          <label class="field-label" for="brokerFridgeUser">Fridge&rsquo;s login</label>
+          <input type="text" id="brokerFridgeUser" placeholder="Username" autocomplete="off" autocapitalize="none" spellcheck="false">
+          <input type="password" id="brokerFridgePass" placeholder="Password" autocomplete="new-password">
+          <button id="brokerBtn">Test logins &amp; move</button>
+          <p class="msg" id="brokerMsg"></p>
+        </div>
       </div>
 
       <div class="card" id="storeCard">
@@ -765,7 +812,7 @@ router.get('/', (req, res) => {
     items:    { every: 30000, run: function() { refreshCategories(); refreshItems(); } },
     orders:   { every: 30000, run: function() { refreshOrders(); } },
     insights: { every: 60000, run: function() { refreshInsights(); } },
-    device:   { every: 10000, run: function() { refreshEvents(); showStoreTime(); } },
+    device:   { every: 10000, run: function() { refreshEvents(); showStoreTime(); refreshBroker(); } },
   };
 
   var dashboardOn = false;
@@ -853,8 +900,12 @@ router.get('/', (req, res) => {
 
   // ── Status ──────────────────────────────────────────────────────────────────
 
+  var lastStatus = null;   // the latest /admin/status response
+
   function refreshStatus() {
     api('GET', '/admin/status').then(function(d) {
+      lastStatus = d;
+      renderTest(d.test);
       document.getElementById('dot').className          = 'dot ' + (d.online ? 'online' : 'offline');
       document.getElementById('statusText').textContent   = (d.online ? 'Online' : 'Offline') + ' — ' + DEVICEID;
       document.getElementById('lastSeenText').textContent = d.lastSeen ? 'Last seen ' + timeAgo(d.lastSeen) : '';
@@ -871,6 +922,61 @@ router.get('/', (req, res) => {
       document.getElementById('infoFirmware').textContent = w.version ? 'v' + w.version : '—';
     }).catch(function() {});
   }
+
+  // ── Test mode ───────────────────────────────────────────────────────────────
+
+  var testBtn = document.getElementById('testBtn');
+  var testMsg = document.getElementById('testMsg');
+
+  function testMinutesLeft(t) {
+    return Math.max(1, Math.ceil((new Date(t.until).getTime() - Date.now()) / 60000));
+  }
+
+  function renderTest(t) {
+    var pill  = document.getElementById('testPill');
+    var state = document.getElementById('testState');
+    pill.hidden = !t.on;
+    if (t.on) pill.textContent = 'TEST \u00B7 ' + testMinutesLeft(t) + ' min';
+    state.textContent = t.on ? 'On \u2014 switches off in ' + testMinutesLeft(t) + ' min' : 'Off';
+    state.className   = 'test-state' + (t.on ? ' on' : '');
+    testBtn.textContent = t.on ? 'Turn off' : 'Turn on for ' + t.minutes + ' minutes';
+    testBtn.disabled    = !t.on && !t.sandbox_configured;
+    document.getElementById('testMinutes').textContent    = t.minutes;
+    document.getElementById('testSetup').hidden           = t.sandbox_configured;
+    document.getElementById('testWebhookUrl').textContent = t.webhook_url || 'Set BASE_URL in Railway first';
+  }
+
+  testBtn.addEventListener('click', function() {
+    var on = !(lastStatus && lastStatus.test.on);
+    if (on && !confirm('Turn on test mode? Until it switches off, checkouts at this fridge use Square test cards and the fridge unlocks without a real payment.')) return;
+    testBtn.disabled = true;
+    flashMsg(testMsg, 'msg', '', 0);
+    api('POST', '/admin/test-mode', { on: on }).then(function() {
+      flashMsg(testMsg, 'msg ok', on ? 'Test mode on.' : 'Test mode off.', 4000);
+    }).catch(function(e) {
+      flashMsg(testMsg, 'msg err', e.message, 6000);
+    }).finally(function() {
+      refreshStatus();
+    });
+  });
+
+  document.getElementById('clearTestOrdersBtn').addEventListener('click', function() {
+    if (!confirm('Delete every test order? Real orders are kept.')) return;
+    var btn = this;
+    var msg = document.getElementById('clearTestOrdersMsg');
+    btn.disabled = true;
+    api('DELETE', '/admin/orders?sandbox=true').then(function(d) {
+      orderList    = orderList.filter(function(o) { return !o.sandbox; });
+      latestOrders = latestOrders.filter(function(o) { return !o.sandbox; });
+      renderOrders();
+      renderLatestOrders();
+      flashMsg(msg, 'msg ok', 'Deleted ' + d.count + (d.count === 1 ? ' test order.' : ' test orders.'), 4000);
+    }).catch(function(err) {
+      flashMsg(msg, 'msg err', err.message, 5000);
+    }).finally(function() {
+      btn.disabled = false;
+    });
+  });
 
   // ── Charts ──────────────────────────────────────────────────────────────────
 
@@ -1647,6 +1753,7 @@ router.get('/', (req, res) => {
     var main =
       '<span class="order-top">' +
         '<span class="badge ' + o.status + '">' + o.status.replace(/_/g, ' ') + '</span>' +
+        (o.sandbox ? '<span class="badge test">test</span>' : '') +
         '<span class="order-total">' + money(orderTotal(o)) + '</span>' +
         '<span class="order-time">' + orderTime(o.created_at) + '</span>' +
         (interactive ? '<span class="order-chev" aria-hidden="true">&#x203A;</span>' : '') +
@@ -2173,8 +2280,10 @@ router.get('/', (req, res) => {
   // Wording and colour for activity log rows, shared by this tab's list and
   // each order's History. Admin actions get their own colour so it's easy to
   // spot who opened the fridge.
-  var ACTIVITY_RED   = ['refund_failed', 'unlock_failed', 'checkout_failed', 'auth_failed', 'ota_failed', 'offline', 'unlock_timeout'];
-  var ACTIVITY_AMBER = ['late_payment', 'out_of_stock', 'refund_issued', 'started', 'ota_start', 'rebooting', 'wifi_updating', 'wifi_reset'];
+  var ACTIVITY_RED   = ['refund_failed', 'unlock_failed', 'checkout_failed', 'auth_failed', 'ota_failed', 'offline', 'unlock_timeout',
+                        'webhook_mode_mismatch', 'mqtt_update_failed', 'broker_move_failed'];
+  var ACTIVITY_AMBER = ['late_payment', 'out_of_stock', 'refund_issued', 'started', 'ota_start', 'rebooting', 'wifi_updating', 'wifi_reset',
+                        'test_mode_off'];
   var ACTIVITY_GREEN = ['paid', 'complete', 'unlocked', 'online', 'ota_complete'];
 
   function activityColor(r) {
@@ -2189,8 +2298,8 @@ router.get('/', (req, res) => {
     var d = r.detail || {};
     var text;
     switch (r.event) {
-      case 'checkout_started':   text = 'Checkout started &#x2014; sent to Square'; break;
-      case 'checkout_cancelled': text = 'Customer went back to edit their cart &#x2014; checkout cancelled'; break;
+      case 'checkout_started':   text = d.sandbox ? 'Test checkout started &#x2014; sent to Square&#x2019;s sandbox' : 'Checkout started &#x2014; sent to Square'; break;
+      case 'checkout_cancelled': text = d.test_mode_ended ? 'Test mode ended &#x2014; open test checkout cancelled' : 'Customer went back to edit their cart &#x2014; checkout cancelled'; break;
       case 'checkout_expired':   text = 'Checkout expired unpaid &#x2014; fridge was never unlocked'; break;
       case 'checkout_failed':    text = 'Couldn&#x2019;t create the Square checkout: ' + escapeAttr(d.error); break;
       case 'paid':               text = 'Paid ' + money(d.amount_cents); break;
@@ -2199,7 +2308,7 @@ router.get('/', (req, res) => {
       case 'unlock_sent':        text = 'Unlock sent to fridge'; break;
       case 'unlock_failed':      text = 'Couldn&#x2019;t send unlock: ' + escapeAttr(d.error); break;
       case 'complete':           text = d.door_close_missed ? 'Completed (door close never received)' : 'Completed'; break;
-      case 'refund_issued':      text = 'Refunded ' + money(d.amount_cents) + ' &#x2014; ' + escapeAttr(d.reason); break;
+      case 'refund_issued':      text = 'Refunded ' + money(d.amount_cents) + (d.sandbox ? ' in the sandbox' : '') + ' &#x2014; ' + escapeAttr(d.reason); break;
       case 'refund_failed':      text = 'Refund of ' + money(d.amount_cents) + ' FAILED: ' + escapeAttr(d.error); break;
       case 'unlocked':           text = 'Fridge unlocked'; break;
       case 'door_open':          text = 'Door opened'; break;
@@ -2217,6 +2326,12 @@ router.get('/', (req, res) => {
       case 'rebooting':          text = 'Fridge rebooting'; break;
       case 'wifi_updating':      text = 'Fridge switching WiFi network'; break;
       case 'wifi_reset':         text = 'Fridge WiFi erased &#x2014; in setup mode'; break;
+      case 'mqtt_updating':      text = 'Fridge restarting onto the new MQTT broker'; break;
+      case 'mqtt_trial':         text = 'Fridge reached the new MQTT broker &#x2014; confirming'; break;
+      case 'mqtt_updated':       text = 'Fridge kept the new MQTT broker'; break;
+      case 'mqtt_update_failed': text = 'Fridge couldn&#x2019;t use the new MQTT broker (' + escapeAttr(d.reason || 'no reason given') + ') &#x2014; back on the old one'; break;
+      case 'broker_moved':       text = 'Server and fridge moved to ' + escapeAttr(d.host); break;
+      case 'broker_move_failed': text = 'Move to ' + escapeAttr(d.host) + ' failed: ' + escapeAttr(d.error); break;
       case 'started':            text = 'Server restarted'; break;
       case 'admin_unlock':       text = 'Admin unlocked the fridge'; break;
       case 'admin_lock':         text = 'Admin locked the fridge'; break;
@@ -2224,8 +2339,13 @@ router.get('/', (req, res) => {
       case 'admin_wifi_update':  text = 'Admin changed WiFi to &#x201C;' + escapeAttr(d.ssid) + '&#x201D;'; break;
       case 'admin_wifi_reset':   text = 'Admin reset the fridge&#x2019;s WiFi'; break;
       case 'admin_ota':          text = 'Admin started a firmware update'; break;
+      case 'admin_broker_move':  text = 'Admin started moving to MQTT broker ' + escapeAttr(d.host); break;
       case 'order_deleted':      text = 'Admin deleted the order'; break;
       case 'orders_cleared':     text = 'Admin deleted all orders (' + d.count + ')'; break;
+      case 'test_orders_cleared': text = 'Admin deleted test orders (' + d.count + ')'; break;
+      case 'test_mode_on':       text = 'Admin turned on test mode (Square sandbox)'; break;
+      case 'test_mode_off':      text = d.expired ? 'Test mode switched itself off' : 'Admin turned off test mode'; break;
+      case 'webhook_mode_mismatch': text = (d.sandbox ? 'Sandbox' : 'Live') + ' payment came in for a ' + (d.sandbox ? 'live' : 'test') + ' order &#x2014; ignored'; break;
       default:                   text = escapeAttr(r.event).replace(/_/g, ' ');
     }
     if (d.admin_unlock) text += ' (admin unlock)';
@@ -2365,6 +2485,78 @@ router.get('/', (req, res) => {
     });
   });
 
+  // ── MQTT broker ─────────────────────────────────────────────────────────────
+
+  var brokerTimer  = null;
+  var BROKER_STEPS = {
+    testing:    'Testing the logins&#x2026;',
+    waiting:    'Fridge is restarting onto HOST&#x2026;',
+    confirming: 'Fridge reached HOST &#x2014; confirming&#x2026;',
+  };
+
+  // While a move is under way, checks every 3s instead of waiting for the
+  // Device tab's 10s poll.
+  function refreshBroker() {
+    api('GET', '/admin/broker').then(function(b) {
+      document.getElementById('brokerInUse').textContent = b.host
+        ? b.host + ':' + b.port + (b.source === 'env' ? ' (from Railway settings)' : '')
+        : '—';
+      var el = document.getElementById('brokerMove');
+      var m  = b.move;
+      var step = m && BROKER_STEPS[m.state];
+      if (!m) {
+        el.className = 'msg'; el.innerHTML = '';
+      } else if (step) {
+        el.className = 'msg'; el.innerHTML = step.replace('HOST', escapeAttr(m.host));
+      } else if (m.state === 'done') {
+        el.className = 'msg ok'; el.innerHTML = 'Moved to ' + escapeAttr(m.host) + ' ' + timeAgo(m.finished_at) + '.';
+      } else {
+        el.className = 'msg err'; el.innerHTML = 'Move to ' + escapeAttr(m.host) + ' failed: ' + escapeAttr(m.error);
+      }
+      document.getElementById('brokerBtn').disabled = !!step;
+      clearTimeout(brokerTimer);
+      if (step && activeTab === 'device') brokerTimer = setTimeout(refreshBroker, 3000);
+    }).catch(function() {});
+  }
+
+  document.getElementById('brokerOpenBtn').addEventListener('click', function() {
+    var form = document.getElementById('brokerForm');
+    form.hidden = !form.hidden;
+    this.textContent = form.hidden ? 'Move to another broker' : 'Cancel';
+  });
+
+  document.getElementById('brokerBtn').addEventListener('click', function() {
+    var btn = this;
+    var msg = document.getElementById('brokerMsg');
+    function field(id) { return document.getElementById(id).value.trim(); }
+    var body = {
+      host:             field('brokerHost'),
+      port:             Number(field('brokerPort')),
+      backend_username: field('brokerServerUser'),
+      backend_password: document.getElementById('brokerServerPass').value,
+      fridge_username:  field('brokerFridgeUser'),
+      fridge_password:  document.getElementById('brokerFridgePass').value,
+    };
+    if (!body.host || !body.port || !body.backend_username || !body.backend_password ||
+        !body.fridge_username || !body.fridge_password) {
+      flashMsg(msg, 'msg err', 'Fill in every field.', 4000);
+      return;
+    }
+    if (!confirm('Move the fridge and the server to ' + body.host + '? The fridge restarts and is offline for about a minute.')) return;
+    btn.disabled = true;
+    flashMsg(msg, 'msg', 'Testing the logins…', 0);
+    withRestartCheck('/admin/broker', body).then(function() {
+      document.getElementById('brokerServerPass').value = '';
+      document.getElementById('brokerFridgePass').value = '';
+      flashMsg(msg, 'msg ok', 'Both logins work. The fridge is restarting onto the new broker.', 6000);
+      refreshBroker();
+    }).catch(function(e) {
+      flashMsg(msg, 'msg err', e.message, 10000);
+      btn.disabled = false;
+      refreshBroker();
+    });
+  });
+
   // ── Settings ────────────────────────────────────────────────────────────────
 
   var tzSelect    = document.getElementById('tzSelect');
@@ -2497,7 +2689,37 @@ router.get('/status', requireAdmin, (req, res) => {
     online:   isDeviceOnline(device_id),
     lastSeen: lastSeen ? lastSeen.toISOString() : null,
     wifi:     getDeviceWifiInfo(device_id),
+    test: {
+      on:                 isTestOn(device_id),
+      until:              getDevice(device_id)?.test_until ?? null,
+      minutes:            TEST_MODE_MINUTES,
+      sandbox_configured: sandboxConfigured(),
+      webhook_url:        sandboxWebhookUrl(),
+    },
   });
+});
+
+// Test mode: the fridge's checkouts go to Square's sandbox for
+// TEST_MODE_MINUTES, then it switches itself off (index.js). { on: true }
+// again while it's on starts the time over. Turning it off cancels any test
+// checkout still open, so it doesn't hold the fridge for real customers.
+router.post('/test-mode', requireAdmin, async (req, res) => {
+  const on = req.body?.on === true;
+  const device_id = DEVICE_ID();
+  if (on && !sandboxConfigured()) {
+    return res.status(400).json({
+      error: 'Square sandbox isn\u2019t set up. Add SQUARE_SANDBOX_ACCESS_TOKEN, SQUARE_SANDBOX_LOCATION_ID and SQUARE_SANDBOX_WEBHOOK_SIGNATURE_KEY in Railway.',
+    });
+  }
+  try {
+    const device = await setTestMode(device_id, on);
+    if (!device) return res.status(404).json({ error: `No fridge called "${device_id}"` });
+    await logActivity({ device_id, source: 'admin', event: on ? 'test_mode_on' : 'test_mode_off' });
+    if (!on) await cancelPendingTestOrders(device_id);
+    res.json({ ok: true, until: device.test_until });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 // Restarting the device (reboot, WiFi change, OTA) mid-purchase could stop a
@@ -2542,6 +2764,71 @@ router.post('/wifi-reset', requireAdmin, async (req, res) => {
     res.json({ ok: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+router.get('/broker', requireAdmin, (req, res) => {
+  res.json(getBrokerStatus());
+});
+
+// Lengths keep the signed mqtt_update inside the fridge's 512-byte MQTT buffer.
+const BROKER_HOST = /^[a-z0-9.-]{1,100}$/;
+
+function versionAtLeast(version, min) {
+  const a = String(version).split('.').map(Number);
+  const b = min.split('.').map(Number);
+  for (let i = 0; i < b.length; i++) {
+    if ((a[i] || 0) !== b[i]) return (a[i] || 0) > b[i];
+  }
+  return true;
+}
+// Printable ASCII except " and \, so the signed command reads the same on
+// the fridge as on the server.
+const BROKER_LOGIN = /^[\x20\x21\x23-\x5b\x5d-\x7e]+$/;
+
+// Moves the fridge and the server to another MQTT broker; see "Broker move"
+// in mqttClient.js. Answers once both logins work and the fridge has been
+// told; GET /broker follows the rest.
+router.post('/broker', requireAdmin, async (req, res) => {
+  const b    = req.body || {};
+  const host = String(b.host || '').trim().toLowerCase();
+  const port = Number(b.port);
+  if (!BROKER_HOST.test(host)) {
+    return res.status(400).json({ error: 'Enter just the broker\'s host name, e.g. xxxx.emqxsl.com' });
+  }
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return res.status(400).json({ error: 'Port must be a number from 1 to 65535' });
+  }
+  const logins = [
+    ['Server username', b.backend_username, 63], ['Server password', b.backend_password, 100],
+    ['Fridge username', b.fridge_username,  63], ['Fridge password', b.fridge_password,  100],
+  ];
+  for (const [name, value, max] of logins) {
+    if (typeof value !== 'string' || !BROKER_LOGIN.test(value) || value.length > max) {
+      return res.status(400).json({
+        error: `${name}: up to ${max} letters, numbers or symbols, not " or \\`,
+      });
+    }
+  }
+  const device_id = DEVICE_ID();
+  if (!isDeviceOnline(device_id)) return res.status(503).json({ error: 'Device is offline' });
+  // Older firmware ignores mqtt_update, and the move would wait out its
+  // timeout. The version is only known once the fridge has booted since the
+  // server started, so an unknown one is let through.
+  const version = getDeviceWifiInfo(device_id)?.version;
+  if (version && !versionAtLeast(version, '1.1.0')) {
+    return res.status(400).json({ error: `The fridge runs firmware ${version}; moving brokers needs 1.1.0 or newer` });
+  }
+  try {
+    if (await refuseIfOrderInProgress(req, res, device_id)) return;
+    await logActivity({ device_id, source: 'admin', event: 'admin_broker_move', detail: { host, port } });
+    res.json(await startBrokerMove({
+      device_id, host, port,
+      backend: { username: b.backend_username, password: b.backend_password },
+      fridge:  { username: b.fridge_username,  password: b.fridge_password },
+    }));
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message });
   }
 });
 
@@ -2855,10 +3142,12 @@ router.delete('/orders/:order_id', requireAdmin, async (req, res) => {
   }
 });
 
+// ?sandbox=true deletes only test orders.
 router.delete('/orders', requireAdmin, async (req, res) => {
+  const testOnly = req.query.sandbox === 'true';
   try {
-    const count = await deleteAllOrders();
-    await logActivity({ source: 'admin', event: 'orders_cleared', detail: { count } });
+    const count = testOnly ? await deleteTestOrders() : await deleteAllOrders();
+    await logActivity({ source: 'admin', event: testOnly ? 'test_orders_cleared' : 'orders_cleared', detail: { count } });
     res.json({ ok: true, count });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -2878,7 +3167,10 @@ router.post('/refund/:order_id', requireAdmin, async (req, res) => {
     // fall back to the pre-tax item sum only for orders that predate that
     // column being populated.
     const amount_cents = order.total_cents ?? order.items.reduce((sum, it) => sum + it.quantity * it.unit_price_cents, 0);
-    await createRefund({ payment_id: order.square_payment_id, order_id, amount_cents, reason: 'Refunded by store' });
+    await createRefund({
+      payment_id: order.square_payment_id, order_id, device_id: order.device_id, amount_cents,
+      reason: 'Refunded by store', sandbox: order.sandbox,
+    });
     await updateOrder(order_id, { status: 'refunded' });
     res.json({ ok: true });
   } catch (err) {

@@ -64,6 +64,27 @@ async function setSetting(key, value) {
   console.log(`[SETTINGS] ${key} → ${value}`);
 }
 
+// Settings that hold passwords (the MQTT broker logins). Stored as JSON in
+// the same table, but never logged and never part of getSettings(), which
+// only returns the keys in DEFAULTS. null deletes the setting.
+async function getPrivateSetting(key) {
+  const { rows } = await pool.query('SELECT value FROM settings WHERE key = $1', [key]);
+  return rows.length ? JSON.parse(rows[0].value) : null;
+}
+
+async function setPrivateSetting(key, value) {
+  if (value == null) {
+    await pool.query('DELETE FROM settings WHERE key = $1', [key]);
+  } else {
+    await pool.query(
+      `INSERT INTO settings (key, value) VALUES ($1, $2)
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+      [key, JSON.stringify(value)]
+    );
+  }
+  console.log(`[SETTINGS] ${key} ${value == null ? 'cleared' : 'saved'}`);
+}
+
 // ── Closed days ───────────────────────────────────────────────────────────────
 
 const MAX_CLOSURE_DAYS = 366;   // longest single closed date range
@@ -122,6 +143,6 @@ function openDaySql(d, n) {
 }
 
 module.exports = {
-  US_TIMEZONES, initSettingsTable, getSettings, setSetting,
+  US_TIMEZONES, initSettingsTable, getSettings, setSetting, getPrivateSetting, setPrivateSetting,
   normalizeClosedDates, closures, openDaySql,
 };

@@ -4,6 +4,7 @@ const path = require('path');
 const zlib = require('zlib');
 const { pool } = require('./db');
 const { getSettings, setSetting, openDaySql } = require('./settingsStore');
+const { salesScope, firstSaleDay } = require('./orderStore');
 
 // Weather from the US National Weather Service (api.weather.gov): free for
 // any use, no API key. It only keeps a week of station observations, so each
@@ -220,9 +221,10 @@ function refreshWeather() {
   return queue;
 }
 
-// Orders placed during a weather_days row's day, as a subquery.
-const ORDERS_THAT_DAY = (day) => `(SELECT COUNT(*) FROM orders o
-   WHERE o.status = 'complete'
+// Orders placed during a weather_days row's day, as a subquery. $n is the
+// device id (see salesScope).
+const ORDERS_THAT_DAY = (day, n) => `(SELECT COUNT(*) FROM orders o
+   WHERE o.status = 'complete' AND ${salesScope('o', n)}
      AND o.created_at >= ${day}::timestamp AT TIME ZONE $1
      AND o.created_at <  (${day} + 1)::timestamp AT TIME ZONE $1)`;
 
@@ -304,16 +306,18 @@ function itemsByWeather(days, itemRows, unitRows) {
 
 // Sales against the recorded weather: every recorded open day from the first
 // sale on, whatever range is picked. Plus the last few open days one by one,
-// and the forecast from today on. closed is settingsStore's closures().
-async function getWeatherInsights(location, timezone, closed) {
+// and the forecast from today on. closed is settingsStore's closures();
+// device_id: one fridge's sales, or null for every fridge.
+async function getWeatherInsights(location, timezone, closed, device_id = null) {
   if (!location) return { location: null };
-  const params    = [timezone, location.station, closed.days, closed.dates];
+  // $3 and $4 are the closed weekdays and dates, $5 the device id.
+  const params    = [timezone, location.station, closed.days, closed.dates, device_id];
   const openDay   = (d) => openDaySql(d, 3);
-  const firstSale = `(SELECT date_trunc('day', MIN(created_at) AT TIME ZONE $1) FROM orders WHERE status = 'complete')`;
+  const firstSale = firstSaleDay(5);
   const [daysQ, sinceQ, recentQ, itemsQ, unitsQ] = await Promise.all([
     pool.query(
       `SELECT w.day::text AS day, EXTRACT(ISODOW FROM w.day)::int AS dow, w.wet_hours, w.temp_max_f,
-              ${ORDERS_THAT_DAY('w.day')} AS orders
+              ${ORDERS_THAT_DAY('w.day', 5)} AS orders
        FROM weather_days w
        WHERE w.station = $2 AND ${openDay('w.day')} AND w.day >= ${firstSale}`,
       params
@@ -323,7 +327,7 @@ async function getWeatherInsights(location, timezone, closed) {
     // from before recording began, just show no weather).
     pool.query(
       `SELECT d::date::text AS day, EXTRACT(ISODOW FROM d)::int AS dow,
-              w.temp_max_f, w.wet_hours, w.summary, ${ORDERS_THAT_DAY('d::date')} AS orders
+              w.temp_max_f, w.wet_hours, w.summary, ${ORDERS_THAT_DAY('d::date', 5)} AS orders
        FROM generate_series(date_trunc('day', NOW() AT TIME ZONE $1) - INTERVAL '21 days',
                             date_trunc('day', NOW() AT TIME ZONE $1) - INTERVAL '1 day', INTERVAL '1 day') AS d
        LEFT JOIN weather_days w ON w.station = $2 AND w.day = d::date
@@ -336,15 +340,15 @@ async function getWeatherInsights(location, timezone, closed) {
       `SELECT i.id, i.name, (MIN(o.created_at) AT TIME ZONE $1)::date::text AS first_day
        FROM items i
        JOIN order_items oi ON oi.item_id = i.id
-       JOIN orders o ON o.id = oi.order_id AND o.status = 'complete'
+       JOIN orders o ON o.id = oi.order_id AND o.status = 'complete' AND ${salesScope('o', 2)}
        WHERE i.active
        GROUP BY i.id, i.name`,
-      [timezone]
+      [timezone, device_id]
     ),
     pool.query(
       `SELECT w.day::text AS day, oi.item_id, SUM(oi.quantity)::int AS units
        FROM weather_days w
-       JOIN orders o ON o.status = 'complete'
+       JOIN orders o ON o.status = 'complete' AND ${salesScope('o', 5)}
                     AND o.created_at >= w.day::timestamp AT TIME ZONE $1
                     AND o.created_at <  (w.day + 1)::timestamp AT TIME ZONE $1
        JOIN order_items oi ON oi.order_id = o.id

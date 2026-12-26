@@ -62,6 +62,7 @@ router.get('/', async (req, res) => {
       animation: spin 0.7s linear infinite;
     }
     @keyframes spin { to { transform: rotate(360deg); } }
+    .test-note { margin-top: 1.5rem; font-size: 0.8rem; color: #6b4e00; }
   </style>
 </head>
 <body>
@@ -71,6 +72,7 @@ router.get('/', async (req, res) => {
       <div class="spinner"></div>
       <span>Unlocking fridge…</span>
     </div>
+    ${order?.sandbox ? '<p class="test-note">Test order: paid through Square&#39;s sandbox, no real charge.</p>' : ''}
   </div>
 
   <script>

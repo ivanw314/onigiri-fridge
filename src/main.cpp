@@ -10,7 +10,7 @@
 #include <time.h>
 #include "secrets.h"
 
-#define FIRMWARE_VERSION "1.0.0"
+#define FIRMWARE_VERSION "1.1.0"
 
 // ── constants (not secrets) ───────────────────────────────────
 const int            MQTT_PORT         = 8883;
@@ -19,6 +19,24 @@ const unsigned long  UNLOCK_TIMEOUT_MS = 60000;
 const unsigned long  HEARTBEAT_MS          = 30000;
 const unsigned long  RECONNECT_INTERVAL_MS = 5000;
 // ─────────────────────────────────────────────────────────────
+
+// ── MQTT broker settings ──────────────────────────────────────
+// Saved in NVS (namespace "mqtt"); secrets.h is the default until the admin
+// panel saves others. A signed mqtt_update command stores new settings as a
+// candidate and reboots to try them, once. The candidate is kept only if the
+// backend confirms through the new broker (mqtt_confirm) in time. If the
+// fridge can't connect, isn't confirmed, or reboots first for any reason,
+// it goes back to the settings it had and reports mqtt_update_failed.
+struct BrokerConfig { char host[128]; uint16_t port; char user[64]; char pass[128]; };
+BrokerConfig broker;                       // the settings in use
+bool          brokerTrial      = false;    // trying a candidate from mqtt_update
+unsigned long trialStartedAt   = 0;        // first connect attempt with the candidate
+bool          trialConnected   = false;
+unsigned long trialConnectedAt = 0;
+char          trialAbandon[48] = "";       // why the trial failed; acted on while locked
+char          trialFailReport[48] = "";    // last trial's failure, reported once connected
+const unsigned long TRIAL_CONNECT_MS = 90UL * 1000;       // to first connect
+const unsigned long TRIAL_CONFIRM_MS = 2UL * 60 * 1000;   // then to mqtt_confirm
 
 const int RELAY_PIN = 26;
 const int DOOR_PIN  = 27;
@@ -131,6 +149,91 @@ void performOTA(const char* url) {
   }
 }
 
+// ── Broker settings (see "MQTT broker settings" above) ────────
+static void copyStr(char* dst, size_t size, const char* src) {
+  strncpy(dst, src, size - 1);
+  dst[size - 1] = '\0';
+}
+
+static void clearCandidate(Preferences& p) {
+  p.remove("c_host");
+  p.remove("c_port");
+  p.remove("c_user");
+  p.remove("c_pass");
+  p.remove("trial");
+  p.remove("fail");
+}
+
+// Loads the saved broker settings, else the secrets.h defaults. When an
+// mqtt_update is waiting to be tried, loads that instead, clearing the flag
+// first so any reboot during the trial lands back on the saved settings.
+void loadBrokerConfig() {
+  copyStr(broker.host, sizeof(broker.host), MQTT_HOST);
+  copyStr(broker.user, sizeof(broker.user), MQTT_USER);
+  copyStr(broker.pass, sizeof(broker.pass), MQTT_PASS);
+  broker.port = MQTT_PORT;
+
+  Preferences p;
+  p.begin("mqtt", false);
+  if (p.isKey("host")) {
+    p.getString("host", broker.host, sizeof(broker.host));
+    p.getString("user", broker.user, sizeof(broker.user));
+    p.getString("pass", broker.pass, sizeof(broker.pass));
+    broker.port = p.getUShort("port", MQTT_PORT);
+  }
+  if (p.isKey("c_host")) {
+    if (p.getBool("trial", false)) {
+      p.putBool("trial", false);
+      p.getString("c_host", broker.host, sizeof(broker.host));
+      p.getString("c_user", broker.user, sizeof(broker.user));
+      p.getString("c_pass", broker.pass, sizeof(broker.pass));
+      broker.port = p.getUShort("c_port", MQTT_PORT);
+      brokerTrial = true;
+    } else {
+      // The last trial ended unconfirmed: report why once connected.
+      String why = p.getString("fail", "interrupted");
+      copyStr(trialFailReport, sizeof(trialFailReport), why.c_str());
+      clearCandidate(p);
+    }
+  }
+  p.end();
+  Serial.printf("[MQTT] Broker %s:%u%s\n", broker.host, broker.port,
+    brokerTrial ? " (trying new settings)" : "");
+}
+
+// The backend confirmed through the new broker: keep its settings.
+void commitTrial() {
+  Preferences p;
+  p.begin("mqtt", false);
+  p.putString("host", broker.host);
+  p.putUShort("port", broker.port);
+  p.putString("user", broker.user);
+  p.putString("pass", broker.pass);
+  clearCandidate(p);
+  p.end();
+  brokerTrial = false;
+  Serial.println("[MQTT] New broker confirmed -- saved.");
+  mqtt.publish(TOPIC_EVT, "{\"evt\":\"mqtt_updated\"}");
+}
+
+// The new broker didn't work out. Note why and reboot: the trial flag was
+// cleared at boot, so the fridge comes back on the settings it had.
+void abandonTrial() {
+  Serial.printf("[MQTT] New broker failed (%s) -- going back.\n", trialAbandon);
+  Preferences p;
+  p.begin("mqtt", false);
+  p.putString("fail", trialAbandon);
+  p.end();
+  if (mqtt.connected()) {
+    mqtt.publish(TOPIC_STATUS, "offline", true);  // a clean disconnect sends no Last Will
+    mqtt.loop();
+    delay(200);
+    mqtt.disconnect();
+  }
+  delay(200);
+  ESP.restart();
+}
+
 // ── MQTT message handler ──────────────────────────────────────
 void onMqttMessage(char* topic, byte* payload, unsigned int length) {
   char msg[512];
@@ -183,7 +286,8 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
     snprintf(canonical, sizeof(canonical),
       "{\"cmd\":\"%s\",\"nonce\":\"%s\",\"ts\":%ld,\"url\":\"%s\"}",
       cmd, nonce, ts, url);
-  } else if (strcmp(cmd, "lock") == 0 || strcmp(cmd, "reboot") == 0 || strcmp(cmd, "wifi_reset") == 0) {
+  } else if (strcmp(cmd, "lock") == 0 || strcmp(cmd, "reboot") == 0 || strcmp(cmd, "wifi_reset") == 0 ||
+             strcmp(cmd, "mqtt_confirm") == 0) {
     snprintf(canonical, sizeof(canonical),
       "{\"cmd\":\"%s\",\"nonce\":\"%s\",\"ts\":%ld}",
       cmd, nonce, ts);
@@ -197,6 +301,17 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
     cDoc["password"] = newPass;
     cDoc["ssid"]     = newSsid;
     cDoc["ts"]       = ts;
+    serializeJson(cDoc, canonical, sizeof(canonical));
+  } else if (strcmp(cmd, "mqtt_update") == 0) {
+    // Inserted alphabetically, as above: cmd,host,nonce,pass,port,ts,user
+    JsonDocument cDoc;
+    cDoc["cmd"]   = cmd;
+    cDoc["host"]  = doc["host"] | "";
+    cDoc["nonce"] = nonce;
+    cDoc["pass"]  = doc["pass"] | "";
+    cDoc["port"]  = doc["port"] | 0L;
+    cDoc["ts"]    = ts;
+    cDoc["user"]  = doc["user"] | "";
     serializeJson(cDoc, canonical, sizeof(canonical));
   } else {
     Serial.println("[CMD]  Unrecognised command -- ignored.");
@@ -258,6 +373,36 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
     mqtt.loop();
     delay(200);
     ESP.restart();
+  } else if (strcmp(cmd, "mqtt_update") == 0) {
+    const char* host = doc["host"] | "";
+    long        port = doc["port"] | 0L;
+    const char* user = doc["user"] | "";
+    const char* pass = doc["pass"] | "";
+    if (!*host || strlen(host) >= sizeof(broker.host) || port < 1 || port > 65535 ||
+        strlen(user) >= sizeof(broker.user) || strlen(pass) >= sizeof(broker.pass)) {
+      Serial.println("[CMD]  Broker update rejected -- bad settings.");
+      mqtt.publish(TOPIC_EVT, "{\"evt\":\"mqtt_update_failed\",\"reason\":\"bad settings\"}");
+      return;
+    }
+    Serial.println("[CMD]  Broker update verified -- rebooting to try it.");
+    Preferences p;
+    p.begin("mqtt", false);
+    p.putString("c_host", host);
+    p.putUShort("c_port", (uint16_t)port);
+    p.putString("c_user", user);
+    p.putString("c_pass", pass);
+    p.remove("fail");
+    p.putBool("trial", true);
+    p.end();
+    mqtt.publish(TOPIC_EVT, "{\"evt\":\"mqtt_updating\"}");
+    mqtt.publish(TOPIC_STATUS, "offline", true);  // a clean disconnect sends no Last Will
+    mqtt.loop();
+    delay(200);
+    mqtt.disconnect();
+    delay(200);
+    ESP.restart();
+  } else if (strcmp(cmd, "mqtt_confirm") == 0) {
+    if (brokerTrial) commitTrial();
   }
 }
 
@@ -320,10 +465,11 @@ void syncTime() {
 // ── MQTT connect (also sets Last Will) ───────────────────────
 // Single non-blocking attempt; returns true on success.
 bool tryMqttConnect() {
+  if (brokerTrial && !trialStartedAt) trialStartedAt = millis();
   Serial.print("[MQTT] Connecting...");
   bool ok = mqtt.connect(
     DEVICE_ID,
-    MQTT_USER, MQTT_PASS,
+    broker.user, broker.pass,
     TOPIC_STATUS, 1, true, "offline"
   );
   if (ok) {
@@ -332,16 +478,33 @@ bool tryMqttConnect() {
     mqtt.subscribe(TOPIC_CMD);
     Serial.print("[MQTT] Subscribed to ");
     Serial.println(TOPIC_CMD);
+    if (brokerTrial) {
+      // Asks the backend to confirm through this broker (mqtt_confirm).
+      if (!trialConnected) { trialConnected = true; trialConnectedAt = millis(); }
+      mqtt.publish(TOPIC_EVT, "{\"evt\":\"mqtt_trial\"}");
+    }
+    if (trialFailReport[0]) {
+      char evt[96];
+      snprintf(evt, sizeof(evt), "{\"evt\":\"mqtt_update_failed\",\"reason\":\"%s\"}", trialFailReport);
+      mqtt.publish(TOPIC_EVT, evt);
+      trialFailReport[0] = '\0';
+    }
   } else {
     Serial.print(" failed rc=");
     Serial.println(mqtt.state());
+    // Once connected, the confirm deadline in loop() covers any later drop.
+    if (brokerTrial && !trialConnected && !trialAbandon[0] &&
+        millis() - trialStartedAt >= TRIAL_CONNECT_MS)
+      snprintf(trialAbandon, sizeof(trialAbandon), "couldn't connect (rc=%d)", mqtt.state());
   }
   return ok;
 }
 
-// Blocking connect used at boot and after OTA failure.
+// Blocking connect used at boot and after OTA failure (the fridge is locked
+// both times, so a failed broker trial can reboot right away).
 void connectMqtt() {
   while (!tryMqttConnect()) {
+    if (trialAbandon[0]) abandonTrial();
     Serial.println("[MQTT] Retrying in 5s.");
     delay(5000);
   }
@@ -370,11 +533,13 @@ void setup() {
 
   setState(LOCKED);
 
+  loadBrokerConfig();
   connectWifi();
   syncTime();
 
   wifiClient.setInsecure();
-  mqtt.setServer(MQTT_HOST, MQTT_PORT);
+  wifiClient.setHandshakeTimeout(30);  // seconds; the default 120 stalls a broker trial
+  mqtt.setServer(broker.host, broker.port);
   mqtt.setCallback(onMqttMessage);
   mqtt.setBufferSize(512);
 
@@ -413,6 +578,14 @@ void loop() {
   }
   mqtt.loop();
 
+  // A broker trial that failed, or went unconfirmed too long, reboots back
+  // to the previous settings -- once locked, so an unlock isn't cut off.
+  if (brokerTrial) {
+    if (!trialAbandon[0] && trialConnected && millis() - trialConnectedAt >= TRIAL_CONFIRM_MS)
+      copyStr(trialAbandon, sizeof(trialAbandon), "not confirmed in time");
+    if (trialAbandon[0] && state == LOCKED) abandonTrial();
+  }
+
   // Door sensing
   bool doorClosed = (digitalRead(DOOR_PIN) == LOW);
   if (doorClosed != lastDoorClosed) {
@@ -437,6 +610,16 @@ void loop() {
       prefs.clear();
       prefs.end();
       Serial.println("[WIFI] Credentials cleared -- rebooting into setup AP.");
+      delay(500);
+      ESP.restart();
+    }
+    if (c == 'm') {
+      // Reflashing keeps NVS, so this is how secrets.h's broker comes back.
+      Preferences prefs;
+      prefs.begin("mqtt", false);
+      prefs.clear();
+      prefs.end();
+      Serial.println("[MQTT] Saved broker settings cleared -- rebooting with secrets.h's.");
       delay(500);
       ESP.restart();
     }

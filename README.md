@@ -12,7 +12,7 @@ An ESP32-controlled, WiFi-connected mini fridge for unattended vending. Customer
 6. If the door is never opened within 60s, the device reports `unlock_timeout`; the backend refunds the payment automatically and reverses the stock decrement.
 7. The customer's browser (`/thank-you`) shows live status throughout via Server-Sent Events.
 
-Every backend → device command (`unlock`, `lock`, `reboot`, `wifi_update`, `wifi_reset`, `ota`) is HMAC-SHA256 signed with a shared device secret, timestamp-checked (±30s, once NTP has synced), and nonce-checked (replay protection) by the firmware before it's executed.
+Every backend → device command (`unlock`, `lock`, `reboot`, `wifi_update`, `wifi_reset`, `ota`, `mqtt_update`, `mqtt_confirm`) is HMAC-SHA256 signed with a shared device secret, timestamp-checked (±30s, once NTP has synced), and nonce-checked (replay protection) by the firmware before it's executed.
 
 ## Hardware
 
@@ -74,8 +74,9 @@ The relay switches the 12V supply line itself rather than pulling a trigger wire
 - **Command authentication** (`onMqttMessage` → `verifyHMAC`) — every incoming command needs a timestamp within 30s of the device's NTP-synced clock, an unseen nonce (8-entry ring buffer), and a valid HMAC-SHA256 signature over the canonical (alphabetically sorted) JSON keys, computed with `DEVICE_SECRET`. Any failure publishes `auth_failed` and drops the command.
 - **OTA updates** — the `ota` command triggers a lock-and-flush sequence: the device locks, publishes `ota_start`, cleanly disconnects, downloads and flashes the given URL, then reboots. On failure it reconnects and publishes `ota_failed`.
 - **Heartbeat** — `online` published (retained) every 30s; MQTT's Last Will publishes `offline` on an ungraceful disconnect.
-- **Serial debug console** (115200 baud) — `u` triggers a manual unlock, `r` clears WiFi credentials and reboots into setup mode. Logs are prefixed by subsystem: `[LOCK]`, `[WIFI]`, `[MQTT]`, `[DOOR]`, `[CMD]`, `[AUTH]`, `[OTA]`, `[SNTP]`.
-- **`src/secrets.h`** (gitignored — copy from `src/secrets_example.h`): `MQTT_HOST`, `MQTT_USER`, `MQTT_PASS`, `DEVICE_ID`, `DEVICE_SECRET`.
+- **Serial debug console** (115200 baud) — `u` triggers a manual unlock, `r` clears WiFi credentials and reboots into setup mode, `m` forgets the saved MQTT broker and reboots onto the one in `secrets.h` (reflashing alone keeps NVS, so the saved broker would stay). Logs are prefixed by subsystem: `[LOCK]`, `[WIFI]`, `[MQTT]`, `[DOOR]`, `[CMD]`, `[AUTH]`, `[OTA]`, `[SNTP]`.
+- **MQTT broker, changeable from the admin panel** — the broker's host, port and login live in NVS (namespace `"mqtt"`); `secrets.h` is only the default until one is saved. Device → MQTT broker → *Move to another broker* tests the new logins from the server, then sends a signed `mqtt_update`. The fridge saves the settings as a candidate, reboots onto them once (`mqtt_trial`), and keeps them only when the server answers `mqtt_confirm` through the new broker within 2 minutes (`mqtt_updated`). If it can't connect within 90s, isn't confirmed, or reboots for any other reason first, it boots back onto the previous settings and reports `mqtt_update_failed` with the reason. The server listens on both brokers during the move and saves the new one in the `settings` table once the fridge has kept it.
+- **`src/secrets.h`** (gitignored — copy from `src/secrets_example.h`): `MQTT_HOST`, `MQTT_USER`, `MQTT_PASS` (the default broker), `DEVICE_ID`, `DEVICE_SECRET`.
 
 ### Build & Flash
 
@@ -91,7 +92,7 @@ Upload/monitor ports default to `/dev/tty.usbserial-0001` in [platformio.ini](pl
 
 ## Backend (`backend/`)
 
-Node.js/Express on Railway. HiveMQ Cloud (MQTT over TLS), Postgres, Square Payments.
+Node.js/Express on Railway. MQTT over TLS (the broker saved by the admin panel's broker move, else the `HIVEMQ_*` env vars, named for the broker this started on), Postgres, Square Payments.
 
 | File | Responsibility |
 |------|-----------------|
@@ -99,15 +100,16 @@ Node.js/Express on Railway. HiveMQ Cloud (MQTT over TLS), Postgres, Square Payme
 | `src/db.js` | Shared Postgres connection pool |
 | `src/orderStore.js` | Orders + order_items (cart line items) CRUD, stats, Square-event dedup, SSE client registry |
 | `src/itemStore.js` | Items catalog + categories CRUD, atomic multi-item stock decrement/restore |
-| `src/mqttClient.js` | HiveMQ connection, HMAC command signing/publishing, device heartbeat + online/offline tracking |
+| `src/mqttClient.js` | MQTT broker connection(s) and the admin-panel broker move, HMAC command signing/publishing, device heartbeat + online/offline tracking |
 | `src/activityLog.js` | `activity_log` table — permanent history of order steps, payments, refunds, admin actions and fridge events |
-| `src/square.js` | Square payment links, order lookup, refunds |
+| `src/square.js` | Square payment links, order lookup, refunds; live and sandbox credentials |
 | `src/settingsStore.js` | Store-wide admin settings (time zone, closed weekdays and dates, weather location) |
+| `src/deviceStore.js` | The registered fridges (`devices` table) and each one's test-mode timer |
 | `src/weather.js` | National Weather Service forecast, and each finished day's weather recorded into `weather_days` for Insights |
 | `data/zip-centroids.csv.gz` | ZIP code → lat/lon for the weather location, from the Census Bureau's 2024 Gazetteer ZIP Code Tabulation Areas (public domain) |
 | `src/routes/buy.js` | `GET /buy/:device_id` — multi-item storefront |
 | `src/routes/checkout.js` | `POST /api/checkout` — creates an order + Square payment link |
-| `src/routes/webhook.js` | `POST /webhooks/square` — payment confirmation, stock decrement, triggers unlock |
+| `src/routes/webhook.js` | `POST /webhooks/square` (and `/webhooks/square-sandbox` for test mode) — payment confirmation, stock decrement, triggers unlock |
 | `src/routes/thankyou.js` | `GET /thank-you` — post-payment live status page (SSE) |
 | `src/routes/orders.js` | `GET /api/orders/:id/status` — SSE stream + poll fallback |
 | `src/routes/admin.js` | Admin panel (PWA) + all `/admin/*` management APIs |
@@ -129,6 +131,15 @@ The product catalog lives in Postgres (`items` table: `name`, `price_cents`, `st
 - Deleting an item hard-deletes it if it has no order history, otherwise deactivates it (hidden from the storefront, restorable later) to keep past orders intact.
 - Items can optionally belong to a category (`categories` table: `name`, `position`), managed from the admin panel's **Categories** card. The `/buy` page shows one headed section per category in the admin's chosen order, uncategorized items last under "Other", and a sticky row of chips that jump to each section. Categories with no active items are hidden; with no categories at all the page is one plain list. Deleting a category leaves its items on sale, just uncategorized. The cart total and Pay button stay pinned to the bottom of the screen however long the menu is.
 
+### Test mode
+
+The admin panel's Device tab can put a fridge in test mode for 30 minutes, after which it switches itself off. Meanwhile its checkouts go to Square's sandbox, so the whole purchase (pay, unlock, open, close, refund) can be tried with a test card and nothing is charged. The fridge still unlocks, so anyone who scans the QR code while it's on could do the same.
+
+- It needs the `SQUARE_SANDBOX_*` env vars and a webhook subscription under Sandbox in the Square Developer Dashboard, pointing at `/webhooks/square-sandbox` (the Test mode card shows the exact URL). The `SQUARE_*` vars stay the live ones.
+- Each order records the mode it was placed in (`orders.sandbox`), so a refund after test mode ends still goes to the sandbox, and a payment from the other mode is logged and ignored.
+- Test orders don't change stock or sell-outs, and are left out of Home stats and Insights. They show in Orders with a test badge and can be deleted together.
+- The buy page shows a test-mode banner. If test mode turns on or off after the page loaded, Pay reloads the page instead of starting a checkout in the wrong mode. Ending test mode cancels any test checkout still open.
+
 ### Admin panel (`/admin`)
 
 Installable PWA, Bearer-token auth (`ADMIN_SECRET`), persistent login via localStorage. A slim header shows online/offline and last-seen on every screen; a bottom tab bar switches between five tabs (the URL hash tracks the tab, and the app reopens on the last one used). Only the visible tab polls, and polling pauses while the app is in the background.
@@ -140,13 +151,13 @@ Installable PWA, Bearer-token auth (`ADMIN_SECRET`), persistent login via localS
   - **Sales**, for the last 7 days, 30 days or all time (the range buttons appear only here): revenue, orders, items sold, average order, items per order, refund rate (paid orders later refunded, kept separate from checkouts never paid), and revenue and orders per open day, with ▲/▼ changes against the previous 7 or 30 days (cut off at the same time of day, per open day; shown once sales go back that far); busiest hours and days of the week (weekdays averaged per occurrence, counted from the first sale, closed weekdays left off); top items with share of units sold and the pairs most often bought together.
   - **Stock**, each card on a fixed window: the restock forecast (each active item's sales per open day over the last 14 days and how many days its stock will last, stepping over closed days; plus a line when rain is likely on an open day and rain has made a real difference to sales), and sell-outs over the last 30 days (open days each item ran out — a sale took its last unit — or stayed out all day, and when it usually ran out; recorded in `sellouts` since this was deployed, and setting stock to 0 by hand doesn't count).
   - **Weather**, over every recorded day: the next five days' forecast; the last 7 open days one by one (weather, high, orders); then comparisons that are all made within a weekday, so busy or quiet weekdays don't skew them: orders on rainy days against dry days of the same weekday, once 5 rainy days fall on a weekday with 2+ dry days (rainy = rain or snow seen in 2+ hours between 7 AM and 7 PM); orders by daily high in 10°F bands, each day against the other days on its weekday; and per item, units in rain and on warmer days (the upper half of recorded highs) against dry or cooler days of the same weekday, with the biggest swing called out. Until a location is set it just points to Device → Store. Weather comes from the free National Weather Service API (US only, no key), which only keeps a week of observations, so the backend records each finished day hourly from the nearest airport station (backfilling the past week when the location is set).
-- **Device** — WiFi SSID/signal/firmware version, WiFi credential update, OTA firmware update by URL, a **Store** card (time zone; open days as Mon–Sun toggles saved as you tap; closed dates for vacations and holidays, as date ranges, with past ones kept so they stay out of the averages; weather location by ZIP code or the phone's GPS, pasted "lat, lon" works too), a color-coded activity log (the latest 100 rows of `activity_log`, kept across restarts; admin actions in blue, each row tagged with its order), and a **Danger zone** (Reboot, WiFi factory reset with double-confirm, Clear all orders)
+- **Device** — WiFi SSID/signal/firmware version, **Test mode**, WiFi credential update, OTA firmware update by URL, a **Store** card (time zone; open days as Mon–Sun toggles saved as you tap; closed dates for vacations and holidays, as date ranges, with past ones kept so they stay out of the averages; weather location by ZIP code or the phone's GPS, pasted "lat, lon" works too), a color-coded activity log (the latest 100 rows of `activity_log`, kept across restarts; admin actions in blue, each row tagged with its order), and a **Danger zone** (Reboot, WiFi factory reset with double-confirm, Clear all orders)
 
 Anything that restarts the controller (Reboot, WiFi update or reset, OTA) marks it offline the moment it announces the restart, so the buy page and checkout close until it reconnects instead of taking payments it can't unlock for. Those actions also ask for confirmation if a customer order is in progress (pending, paid or dispensing).
 
 ### Environment variables
 
-See [`backend/.env.example`](backend/.env.example) for the full annotated list — server/database/HiveMQ/Square/admin secrets, plus `ITEM_NAME` / `ITEM_PRICE_CENTS` (legacy catalog-seed + fallback only), the optional `STORE_NAME`, and the optional `WEATHER_CONTACT` (contact details sent to the National Weather Service in the User-Agent, as they request).
+See [`backend/.env.example`](backend/.env.example) for the full annotated list — server/database/MQTT/Square/admin secrets, the optional `SQUARE_SANDBOX_*` set for test mode, plus `ITEM_NAME` / `ITEM_PRICE_CENTS` (legacy catalog-seed + fallback only), the optional `STORE_NAME`, and the optional `WEATHER_CONTACT` (contact details sent to the National Weather Service in the User-Agent, as they request).
 
 ## Repository Structure
 
@@ -164,12 +175,13 @@ onigiri-fridge-phase1/
 │   │   ├── db.js                # Shared Postgres pool
 │   │   ├── orderStore.js        # Orders: CRUD, stats, event dedup, SSE registry
 │   │   ├── itemStore.js         # Items catalog: CRUD, stock decrement/restore
-│   │   ├── mqttClient.js        # HiveMQ connection, HMAC signing, event tracking
+│   │   ├── mqttClient.js        # MQTT connection, HMAC signing, event tracking
+│   │   ├── deviceStore.js       # Registered fridges, test mode
 │   │   ├── square.js            # Payment links, order lookup, refunds
 │   │   └── routes/
 │   │       ├── buy.js           # GET /buy/:device_id — item picker + checkout
 │   │       ├── checkout.js      # POST /api/checkout
-│   │       ├── webhook.js       # POST /webhooks/square
+│   │       ├── webhook.js       # POST /webhooks/square (+ /square-sandbox)
 │   │       ├── thankyou.js      # GET /thank-you — live status page
 │   │       ├── orders.js        # GET /api/orders/:id/status — SSE
 │   │       └── admin.js         # Admin panel + /admin/* APIs
