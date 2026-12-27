@@ -29,6 +29,11 @@ async function initDevicesTable() {
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
   `);
+  // Sales paused from the admin panel (restocking, cleaning, a fault): the
+  // buy page shows a "back shortly" page with pause_note, and checkout
+  // refuses until they're resumed.
+  await pool.query('ALTER TABLE devices ADD COLUMN IF NOT EXISTS paused_at TIMESTAMPTZ');
+  await pool.query('ALTER TABLE devices ADD COLUMN IF NOT EXISTS pause_note TEXT');
   // The fridge that existed before there was a list of them.
   const { rows } = await pool.query('SELECT COUNT(*) FROM devices');
   if (parseInt(rows[0].count, 10) === 0) {
@@ -130,8 +135,34 @@ async function expireTestModes() {
   return rows.map((r) => r.id);
 }
 
+// ── Pause ─────────────────────────────────────────────────────────────────────
+
+const PAUSE_NOTE_MAX = 120;
+
+// { since, note } while sales are paused, else null.
+function getPause(id) {
+  const d = getDevice(id);
+  return d?.paused_at ? { since: d.paused_at, note: d.pause_note || null } : null;
+}
+
+// Pauses sales, with an optional note for customers, or resumes them. Pausing
+// again while paused just changes the note.
+async function setPaused(id, on, note) {
+  const text = on && typeof note === 'string' && note.trim() ? note.trim().slice(0, PAUSE_NOTE_MAX) : null;
+  const { rows } = await pool.query(
+    `UPDATE devices SET paused_at = ${on ? 'COALESCE(paused_at, NOW())' : 'NULL'}, pause_note = $2
+     WHERE id = $1 RETURNING *`,
+    [id, text]
+  );
+  await reload();
+  return rows[0] ?? null;
+}
+
 module.exports = {
   TEST_MODE_MINUTES,
+  PAUSE_NOTE_MAX,
+  getPause,
+  setPaused,
   initDevicesTable,
   listDevices,
   getDevice,

@@ -63,6 +63,9 @@ router.get('/', async (req, res) => {
     }
     @keyframes spin { to { transform: rotate(360deg); } }
     .test-note { margin-top: 1.5rem; font-size: 0.8rem; color: #6b4e00; }
+    .lost      { color: #444; font-size: 0.95rem; line-height: 1.45; }
+    .lost strong { display: block; color: #b45309; font-size: 1.05rem; margin-bottom: 0.4rem; }
+    .order-ref { display: block; margin-top: 0.6rem; font-size: 0.8rem; color: #888; }
   </style>
 </head>
 <body>
@@ -78,9 +81,11 @@ router.get('/', async (req, res) => {
   <script>
     const ORDER_ID  = ${JSON.stringify(order_id)};
     const ITEM_NAME = ${JSON.stringify(itemLabel)};
+    const DEVICE_ID = ${JSON.stringify(order?.device_id ?? null)};
     const statusEl  = document.getElementById('status');
     let done = false;
     let currentStatus = 'pending';
+    let fridgeLost = false;   // the fridge dropped off before unlocking
 
     function setStatus(html) {
       statusEl.innerHTML = html;
@@ -128,10 +133,29 @@ router.get('/', async (req, res) => {
         .catch(() => {});
     };
 
+    // While waiting for the unlock, check the fridge is still connected. If it
+    // drops off first, the unlock may never reach it, so say so instead of
+    // spinning forever. If the unlock does arrive after all, applyStatus
+    // replaces this with "Open the fridge door now!".
+    const fridgeCheck = DEVICE_ID && setInterval(() => {
+      if (done || currentStatus === 'dispensing' || currentStatus === 'unlocked') { clearInterval(fridgeCheck); return; }
+      fetch('/buy/' + encodeURIComponent(DEVICE_ID) + '/status', { cache: 'no-store' })
+        .then(r => r.json())
+        .then((s) => {
+          if (s.connected !== false || fridgeLost || done || currentStatus === 'dispensing') return;
+          fridgeLost = true;
+          setStatus('<p class="lost"><strong>The fridge lost its connection before it could unlock.</strong>' +
+            'Your payment went through. If the fridge doesn&#39;t open, please let the store know and they&#39;ll refund you.' +
+            '<span class="order-ref">Order ' + ORDER_ID.slice(0, 8) + '</span></p>');
+        })
+        .catch(() => {});
+    }, 5000);
+
     // Only show the patience message if we're still waiting for the fridge to unlock.
-    // Don't overwrite "Open the fridge door now!" if dispensing has already been reached.
+    // Don't overwrite "Open the fridge door now!" if dispensing has already been reached,
+    // or the lost-connection message.
     setTimeout(() => {
-      if (!done && currentStatus !== 'dispensing') {
+      if (!done && !fridgeLost && currentStatus !== 'dispensing') {
         setStatus('<span>Taking a little longer than usual… please wait.</span>');
       }
     }, 30_000);

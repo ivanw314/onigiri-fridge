@@ -1,6 +1,6 @@
 'use strict';
 const { Router } = require('express');
-const { isDeviceOnline } = require('../mqttClient');
+const { unavailability, unavailableMessage } = require('../availability');
 const { createOrder, addOrderItems, updateOrder, getActiveOrderForDevice, cancelPendingOrder } = require('../orderStore');
 const { getItem } = require('../itemStore');
 const { isTestOn } = require('../deviceStore');
@@ -31,11 +31,13 @@ router.post('/', async (req, res) => {
     return res.status(400).json({ error: 'Too many distinct items in one order.' });
   }
 
-  // Guard: don't create a payment if the device is offline.
-  // The landing page already checks this, but the user could have the page
-  // open across a network blip and click Pay after the device went offline.
-  if (!isDeviceOnline(device_id)) {
-    return res.status(503).json({ error: 'Device is currently offline. Please try again.' });
+  // Guard: don't create a payment while the fridge can't take an order
+  // (offline, restarting, updating, sales paused). The buy page already
+  // checks, but it may have been open since before; unavailable tells it to
+  // reload, which shows the "back shortly" page.
+  const down = unavailability(device_id);
+  if (down) {
+    return res.status(503).json({ error: `${unavailableMessage(down)} Please try again shortly.`, unavailable: true });
   }
 
   // Read once: the order keeps this mode for good, whatever the fridge's

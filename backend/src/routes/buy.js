@@ -1,5 +1,6 @@
 'use strict';
 const { Router } = require('express');
+const { unavailability, unavailableMessage } = require('../availability');
 const { isDeviceOnline } = require('../mqttClient');
 const { getActiveItems, getCategories } = require('../itemStore');
 const { isTestOn } = require('../deviceStore');
@@ -30,20 +31,48 @@ function groupIntoSections(items, categories) {
   return nonEmpty;
 }
 
+// The "back shortly" page, shown instead of the menu while the fridge can't
+// take an order (see availability.js). Its script checks /status every 10s
+// and reloads once that changes, so a customer can just wait on it.
+function unavailableHtml(down) {
+  const offline = down.reason === 'offline';
+  return `<div class="unavail" data-reason="${down.reason}" data-note="${escapeHtml(down.note || '')}">
+      <h2 class="unavail-title">${offline ? 'Unavailable right now' : '🔧 Back shortly'}</h2>
+      <p class="unavail-text">${escapeHtml(unavailableMessage(down))}</p>
+      ${down.note ? `<p class="unavail-note">${escapeHtml(down.note)}</p>` : ''}
+      <p class="unavail-sub">This page refreshes by itself when the fridge is ready.</p>
+    </div>`;
+}
+
+// GET /buy/:device_id/status
+// Whether the fridge can take an order now: { available, connected } or
+// { available: false, reason, note, connected }. The menu and "back shortly"
+// pages poll it to switch between each other. connected is whether the
+// fridge itself is reachable, which a paused fridge still is: the thank-you
+// page uses it to warn that a paid unlock may not get through.
+router.get('/:device_id/status', (req, res) => {
+  const { device_id } = req.params;
+  const down = unavailability(device_id);
+  const connected = isDeviceOnline(device_id);
+  res.set('Cache-Control', 'no-store');
+  res.json(down ? { available: false, reason: down.reason, note: down.note ?? null, connected } : { available: true, connected });
+});
+
 // GET /buy/:device_id
 // Customer scans QR code → lands here.
-// If device is online: show the cart — each item gets its own qty stepper,
-// so a customer can buy several different items in one purchase.
-// If device is offline: show unavailable message (no payment taken).
+// If the fridge can take an order: show the cart — each item gets its own
+// qty stepper, so a customer can buy several different items in one purchase.
+// If not (offline, restarting, updating, sales paused): the "back shortly"
+// page, which reloads itself once the fridge is ready.
 router.get('/:device_id', async (req, res) => {
   const { device_id } = req.params;
-  const online        = isDeviceOnline(device_id);
+  const down          = unavailability(device_id);
   const test          = isTestOn(device_id);
-  const [items, categories] = online ? await Promise.all([getActiveItems(), getCategories()]) : [[], []];
+  const [items, categories] = !down ? await Promise.all([getActiveItems(), getCategories()]) : [[], []];
 
   let bodyHtml;
-  if (!online) {
-    bodyHtml = `<p class="hint offline">⚠️ This fridge is currently unavailable.<br>Please try again in a moment.</p>`;
+  if (down) {
+    bodyHtml = unavailableHtml(down);
   } else if (items.length === 0) {
     bodyHtml = `<p class="hint offline">Nothing available to buy right now.<br>Please check back later.</p>`;
   } else {
@@ -214,6 +243,14 @@ router.get('/:device_id', async (req, res) => {
     .hint   { font-size: 0.85rem; color: #777; margin-bottom: 1.5rem; line-height: 1.4; }
     .menu + .hint { margin-bottom: 1rem; }
     .hint.offline { color: #c00; }
+    .unavail { padding: 0.25rem 0 0.5rem; }
+    .unavail-title { font-size: 1.15rem; font-weight: 700; margin-bottom: 0.6rem; }
+    .unavail-text { font-size: 0.95rem; color: #444; line-height: 1.45; }
+    .unavail-note {
+      margin-top: 0.9rem; background: #f6f6f1; border-radius: 10px;
+      padding: 0.7rem 0.85rem; font-size: 0.95rem; line-height: 1.4; overflow-wrap: anywhere;
+    }
+    .unavail-sub { margin-top: 1.1rem; font-size: 0.8rem; color: #888; line-height: 1.4; }
     button.pay-btn {
       background: #111;
       color: #fff;
@@ -243,7 +280,7 @@ router.get('/:device_id', async (req, res) => {
 </head>
 <body>
   <div class="card">
-    ${test ? `<p class="test-banner"><strong>Test mode.</strong> Payments aren't real right now; only Square test cards work.</p>` : ''}
+    ${test && !down ? `<p class="test-banner"><strong>Test mode.</strong> Payments aren't real right now; only Square test cards work.</p>` : ''}
     ${STORE_LOGO_URL()
       ? `<img class="logo" src="${escapeHtml(STORE_LOGO_URL())}" alt="${escapeHtml(STORE_NAME())}">`
       : `<div class="emoji">🍙</div>`}
@@ -251,7 +288,41 @@ router.get('/:device_id', async (req, res) => {
     ${bodyHtml}
   </div>
 
-  ${online && items.length ? `<script>
+  ${down ? `<script>
+    (function() {
+      var el    = document.querySelector('.unavail');
+      var shown = el.getAttribute('data-reason') + '|' + el.getAttribute('data-note');
+      function check() {
+        fetch('/buy/' + encodeURIComponent(${JSON.stringify(device_id)}) + '/status', { cache: 'no-store' })
+          .then(function(r) { return r.json(); })
+          .then(function(s) {
+            var now = s.available ? 'available' : s.reason + '|' + (s.note || '');
+            if (now !== shown) window.location.reload();
+          })
+          .catch(function() { /* network blip: try again next time */ });
+      }
+      setInterval(check, 10000);
+      document.addEventListener('visibilitychange', function() { if (!document.hidden) check(); });
+
+      // Back from Square to find the fridge unavailable: free up the order
+      // they started, as the menu page would, so it doesn't hold things up
+      // until the timeout sweep once the fridge is back.
+      window.addEventListener('pageshow', function() {
+        var key = 'onigiri_checkout_pending_' + ${JSON.stringify(device_id)};
+        var pendingOrder;
+        try { pendingOrder = sessionStorage.getItem(key); } catch (e) { return; }
+        if (!pendingOrder) return;
+        sessionStorage.removeItem(key);
+        fetch('/api/checkout/cancel', {
+          method:    'POST',
+          headers:   { 'Content-Type': 'application/json' },
+          body:      JSON.stringify({ device_id: ${JSON.stringify(device_id)}, order_id: pendingOrder }),
+          keepalive: true,
+        }).catch(function() { /* best effort: timeout sweep is the fallback */ });
+      });
+    })();
+  </script>` : ''}
+  ${!down && items.length ? `<script>
     var DEVICE_ID    = ${JSON.stringify(device_id)};
     var CART_KEY     = 'onigiri_cart_' + DEVICE_ID;
     var PENDING_KEY  = 'onigiri_checkout_pending_' + DEVICE_ID;   // holds the order id
@@ -285,6 +356,29 @@ router.get('/:device_id', async (req, res) => {
       });
     })();
 
+    // Keep checking the fridge can still take an order: it could drop off,
+    // restart or be paused while the customer is choosing. If not, reload,
+    // which shows the "back shortly" page; the cart is saved, so it's still
+    // there when the menu comes back. Not while a checkout is starting: its
+    // answer decides then.
+    var checkingOut = false;
+    function checkAvailable() {
+      if (checkingOut || document.hidden) return;
+      fetch('/buy/' + encodeURIComponent(DEVICE_ID) + '/status', { cache: 'no-store' })
+        .then(function(r) { return r.json(); })
+        .then(function(s) { if (!s.available && !checkingOut) window.location.reload(); })
+        .catch(function() { /* network blip: try again next time */ });
+    }
+    setInterval(checkAvailable, 15000);
+    document.addEventListener('visibilitychange', function() { if (!document.hidden) checkAvailable(); });
+    // Back from Square (page restored from the browser's cache): the checkout
+    // that was starting is over, so check again.
+    window.addEventListener('pageshow', function(e) {
+      if (!e.persisted) return;
+      checkingOut = false;
+      checkAvailable();
+    });
+
     function saveCart() {
       var toSave = {};
       Object.keys(cart).forEach(function(id) { toSave[id] = cart[id].qty; });
@@ -302,10 +396,13 @@ router.get('/:device_id', async (req, res) => {
       payBtn.disabled    = false;
       errMsg.textContent = '';
       recompute();
+      // keepalive so the request still goes out if the availability check
+      // reloads the page straight away.
       fetch('/api/checkout/cancel', {
-        method:  'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body:    JSON.stringify({ device_id: DEVICE_ID, order_id: pendingOrder }),
+        method:    'POST',
+        headers:   { 'Content-Type': 'application/json' },
+        body:      JSON.stringify({ device_id: DEVICE_ID, order_id: pendingOrder }),
+        keepalive: true,
       }).catch(function() { /* best effort — timeout sweep is the fallback */ });
     });
 
@@ -353,6 +450,7 @@ router.get('/:device_id', async (req, res) => {
         .map(function(id) { return { item_id: id, quantity: cart[id].qty }; });
       if (!cartItems.length) return;
 
+      checkingOut         = true;
       payBtn.disabled     = true;
       payBtn.textContent  = 'Starting checkout…';
       errMsg.textContent  = '';
@@ -366,6 +464,9 @@ router.get('/:device_id', async (req, res) => {
           // Test mode turned on or off since this page loaded. The cart is
           // saved, so reloading just shows the page as it now is.
           if (data.test_mode_changed) { window.location.reload(); return; }
+          // The fridge became unavailable (restarting, paused...) since this
+          // page loaded. Reloading shows the "back shortly" page.
+          if (data.unavailable) { window.location.reload(); return; }
           if (!res.ok) throw new Error(data.error || 'Checkout failed');
           // Mark this checkout as in-flight so that if the customer backs
           // out of Square to edit their cart, the pageshow handler above
@@ -374,6 +475,7 @@ router.get('/:device_id', async (req, res) => {
           window.location.href = data.checkout_url;
         });
       }).catch(function(e) {
+        checkingOut = false;
         errMsg.textContent = e.message;
         recompute();
       });

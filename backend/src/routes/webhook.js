@@ -6,7 +6,7 @@ const {
 } = require('../orderStore');
 const { decrementStockForItems, restoreStockForItems } = require('../itemStore');
 const { getSquareOrder, createRefund, webhookConfig } = require('../square');
-const { publishUnlock } = require('../mqttClient');
+const { publishUnlock, isDeviceOnline } = require('../mqttClient');
 const { logActivity } = require('../activityLog');
 
 const router = Router();
@@ -183,6 +183,13 @@ async function handleSquareWebhook(req, sandbox) {
     // Status advances to 'dispensing' when the device publishes an 'unlocked' event
     // (handled in index.js via the MQTT emitter).
     await logActivity({ order_id, device_id: order.device_id, source: 'server', event: 'unlock_sent' });
+    // The fridge wasn't connected, so the unlock most likely never reaches
+    // it. Nothing automatic happens (we can't be sure); this flags the order
+    // in red for the store, and the customer's thank-you page says so too.
+    if (!isDeviceOnline(order.device_id)) {
+      console.warn(`[WEBHOOK] Order ${order_id} paid while ${order.device_id} was offline — unlock may not arrive`);
+      await logActivity({ order_id, device_id: order.device_id, source: 'server', event: 'unlock_while_offline' });
+    }
   } catch (err) {
     console.error(`[WEBHOOK] Failed to publish unlock for ${order_id}:`, err.message);
     await logActivity({ order_id, device_id: order.device_id, source: 'server', event: 'unlock_failed', detail: { error: err.message } });

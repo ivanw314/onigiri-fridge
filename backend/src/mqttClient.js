@@ -20,6 +20,17 @@ const adminUnlocks = new Set(); // device_id
 
 const otaPending      = new Set(); // devices mid-OTA (ota_start seen, not yet back online)
 const RESTART_EVENTS  = new Set(['ota_start', 'rebooting', 'wifi_updating', 'wifi_reset', 'mqtt_updating']);
+
+// Restarts the fridge announced, kept until it's back online, so the buy
+// page can say why it's unavailable instead of just "offline". One that
+// takes far longer than it should stops counting: the fridge is then just
+// offline.
+const RESTART_REASONS = {
+  rebooting: 'restarting', wifi_updating: 'restarting', mqtt_updating: 'restarting',
+  ota_start: 'updating', wifi_reset: 'setup',
+};
+const RESTART_LIMIT_MS = { restarting: 5 * 60 * 1000, updating: 10 * 60 * 1000, setup: 30 * 60 * 1000 };
+const restarts = new Map();   // device_id -> { reason, since (ms) }
 const deviceWifiInfo  = new Map(); // device_id → { ssid, rssi, ts }
 
 // ── Connections ───────────────────────────────────────────────────────────────
@@ -120,6 +131,7 @@ function handleMessage(topic, rawPayload, packet, conn) {
       // logged — logging each one buried everything else in Railway's logs.
       const wasOffline = !deviceHeartbeats.has(device_id);
       deviceHeartbeats.set(device_id, new Date());
+      restarts.delete(device_id);
       lastSeenVia.set(device_id, { conn, at: Date.now() });
       if (wasOffline) {
         const event = otaPending.delete(device_id) ? 'ota_complete' : 'online';
@@ -169,7 +181,10 @@ function handleMessage(topic, rawPayload, packet, conn) {
     // now rather than once its last heartbeat goes stale (up to 90s), so
     // nobody can pay for an unlock it will never receive. (For ota_start the
     // clean disconnect also means no LWT would ever mark it offline.)
-    if (RESTART_EVENTS.has(event)) deviceHeartbeats.delete(device_id);
+    if (RESTART_EVENTS.has(event)) {
+      deviceHeartbeats.delete(device_id);
+      restarts.set(device_id, { reason: RESTART_REASONS[event], since: Date.now() });
+    }
     if (event === 'ota_start') otaPending.add(device_id);
     if (event === 'ota_failed') otaPending.delete(device_id);
     console.log(`[MQTT] Event from ${device_id}: ${event}`, order_id ? `(order ${order_id})` : '');
@@ -445,6 +460,18 @@ function getDeviceWifiInfo(device_id) {
   return deviceWifiInfo.get(device_id) || null;
 }
 
+// The restart a fridge announced and hasn't come back from yet:
+// { reason: restarting | updating | setup, since }, or null.
+function getRestartInfo(device_id) {
+  const r = restarts.get(device_id);
+  if (!r) return null;
+  if (Date.now() - r.since > RESTART_LIMIT_MS[r.reason]) {
+    restarts.delete(device_id);
+    return null;
+  }
+  return { reason: r.reason, since: new Date(r.since).toISOString() };
+}
+
 function isDeviceOnline(device_id, maxAgeMs = 90_000) {
   const last = deviceHeartbeats.get(device_id);
   if (!last) return false;
@@ -467,6 +494,7 @@ module.exports = {
   startBrokerMove,
   getBrokerStatus,
   isDeviceOnline,
+  getRestartInfo,
   getDeviceLastSeen,
   getDeviceWifiInfo,
   isAdminUnlockActive,

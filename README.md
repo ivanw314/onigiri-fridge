@@ -104,13 +104,14 @@ Node.js/Express on Railway. MQTT over TLS (the broker saved by the admin panel's
 | `src/activityLog.js` | `activity_log` table — permanent history of order steps, payments, refunds, admin actions and fridge events |
 | `src/square.js` | Square payment links, order lookup, refunds; live and sandbox credentials |
 | `src/settingsStore.js` | Store-wide admin settings (time zone, closed weekdays and dates, weather location) |
-| `src/deviceStore.js` | The registered fridges (`devices` table) and each one's test-mode timer |
+| `src/deviceStore.js` | The registered fridges (`devices` table), each one's test-mode timer and sales pause |
+| `src/availability.js` | Whether a fridge can take an order right now, and if not why: sales paused, restarting, updating, WiFi setup or offline |
 | `src/weather.js` | National Weather Service forecast, and each finished day's weather recorded into `weather_days` for Insights |
 | `data/zip-centroids.csv.gz` | ZIP code → lat/lon for the weather location, from the Census Bureau's 2024 Gazetteer ZIP Code Tabulation Areas (public domain) |
-| `src/routes/buy.js` | `GET /buy/:device_id` — multi-item storefront |
+| `src/routes/buy.js` | `GET /buy/:device_id` — multi-item storefront, or a "back shortly" page while the fridge can't take orders; `GET /buy/:device_id/status` (available, and whether the fridge is connected) for the buy and thank-you pages to poll |
 | `src/routes/checkout.js` | `POST /api/checkout` — creates an order + Square payment link |
 | `src/routes/webhook.js` | `POST /webhooks/square` (and `/webhooks/square-sandbox` for test mode) — payment confirmation, stock decrement, triggers unlock |
-| `src/routes/thankyou.js` | `GET /thank-you` — post-payment live status page (SSE) |
+| `src/routes/thankyou.js` | `GET /thank-you` — post-payment live status page (SSE); says so if the fridge drops off before unlocking |
 | `src/routes/orders.js` | `GET /api/orders/:id/status` — SSE stream + poll fallback |
 | `src/routes/admin.js` | Admin panel (PWA) + all `/admin/*` management APIs |
 
@@ -130,6 +131,21 @@ The product catalog lives in Postgres (`items` table: `name`, `price_cents`, `st
 - Every order snapshots each line item's name/price at purchase time, so later catalog edits or deletions never change historical order display, revenue stats, or refund amounts.
 - Deleting an item hard-deletes it if it has no order history, otherwise deactivates it (hidden from the storefront, restorable later) to keep past orders intact.
 - Items can optionally belong to a category (`categories` table: `name`, `position`), managed from the admin panel's **Categories** card. The `/buy` page shows one headed section per category in the admin's chosen order, uncategorized items last under "Other", and a sticky row of chips that jump to each section. Categories with no active items are hidden; with no categories at all the page is one plain list. Deleting a category leaves its items on sale, just uncategorized. The cart total and Pay button stay pinned to the bottom of the screen however long the menu is.
+
+### Back shortly page
+
+While the fridge can't take an order, the buy page shows a "back shortly" page instead of the menu, and checkout refuses (503, `unavailable: true`, so an open menu page reloads into it). The page says why, then checks `/buy/:device_id/status` every 10 seconds and reloads itself once that changes:
+- **Sales paused** from the admin panel, with the admin's optional note (up to 120 characters).
+- **Restarting** (reboot, WiFi change, broker move), **updating** (OTA) or **being set up** (WiFi reset): the fridge announces these before it goes. The server remembers that until the fridge is back. If it takes much longer than it should (5, 10 and 30 minutes), it's treated as plain offline.
+- **Offline** for no reason the server knows of.
+
+Orders already paid for still go through. Admin unlock works while paused, for restocking.
+
+An open menu page checks the same status every 15 seconds (and when the phone comes back to it), so a customer still choosing sees the back-shortly page as soon as the fridge goes, and finds their cart again when it's back. A checkout they started and backed out of is cancelled from either page.
+
+If the fridge drops off after the customer has paid, the unlock can't reach it (the broker doesn't keep commands for a disconnected fridge). Nothing happens automatically, since the server can't be sure what the fridge got:
+- The thank-you page checks every 5 seconds while it waits for the unlock. If the fridge isn't connected, it replaces the spinner with: the fridge lost its connection, the payment went through, and if it doesn't open, ask the store for a refund (with the first 8 characters of the order ID). If the unlock arrives after all, it switches to "Open the fridge door now!" as usual.
+- If the payment came in while the fridge was already offline, the order's activity gets a red "Paid while the fridge was offline" entry, so the store can check and refund it.
 
 ### Test mode
 
@@ -151,7 +167,10 @@ Installable PWA, Bearer-token auth (`ADMIN_SECRET`), persistent login via localS
   - **Sales**, for the last 7 days, 30 days or all time (the range buttons appear only here): revenue, orders, items sold, average order, items per order, refund rate (paid orders later refunded, kept separate from checkouts never paid), and revenue and orders per open day, with ▲/▼ changes against the previous 7 or 30 days (cut off at the same time of day, per open day; shown once sales go back that far); busiest hours and days of the week (weekdays averaged per occurrence, counted from the first sale, closed weekdays left off); top items with share of units sold and the pairs most often bought together.
   - **Stock**, each card on a fixed window: the restock forecast (each active item's sales per open day over the last 14 days and how many days its stock will last, stepping over closed days; plus a line when rain is likely on an open day and rain has made a real difference to sales), and sell-outs over the last 30 days (open days each item ran out — a sale took its last unit — or stayed out all day, and when it usually ran out; recorded in `sellouts` since this was deployed, and setting stock to 0 by hand doesn't count).
   - **Weather**, over every recorded day: the next five days' forecast; the last 7 open days one by one (weather, high, orders); then comparisons that are all made within a weekday, so busy or quiet weekdays don't skew them: orders on rainy days against dry days of the same weekday, once 5 rainy days fall on a weekday with 2+ dry days (rainy = rain or snow seen in 2+ hours between 7 AM and 7 PM); orders by daily high in 10°F bands, each day against the other days on its weekday; and per item, units in rain and on warmer days (the upper half of recorded highs) against dry or cooler days of the same weekday, with the biggest swing called out. Until a location is set it just points to Device → Store. Weather comes from the free National Weather Service API (US only, no key), which only keeps a week of observations, so the backend records each finished day hourly from the nearest airport station (backfilling the past week when the location is set).
-- **Device** — WiFi SSID/signal/firmware version, **Test mode**, WiFi credential update, OTA firmware update by URL, a **Store** card (time zone; open days as Mon–Sun toggles saved as you tap; closed dates for vacations and holidays, as date ranges, with past ones kept so they stay out of the averages; weather location by ZIP code or the phone's GPS, pasted "lat, lon" works too), a color-coded activity log (the latest 100 rows of `activity_log`, kept across restarts; admin actions in blue, each row tagged with its order), and a **Danger zone** (Reboot, WiFi factory reset with double-confirm, Clear all orders)
+- **Device**, in three views (a switch at the top, remembered like Insights'):
+  - **Fridge**: online status and last seen, then rows for WiFi (network and signal), firmware version and MQTT broker. Tapping a row opens its form: WiFi credential update, OTA firmware update by URL, or the broker move. The fridge reports its network and firmware only when it starts up, so after a server restart they read "Not reported yet" until its next restart. Then **Pause sales** (with an optional note for customers; the header shows a PAUSED label while it's on), **Test mode** (setup steps, sandbox webhook URL and "Delete test orders" folded under "Setup & test orders"), and a **Danger zone** (Reboot, WiFi factory reset with double-confirm).
+  - **Store**: **Hours** (time zone; open days as Mon–Sun toggles saved as you tap; closed dates for vacations and holidays, as date ranges, with past ones kept so they stay out of the averages), **Weather location** (by ZIP code or the phone's GPS, pasted "lat, lon" works too), and a **Danger zone** with Clear all orders.
+  - **Activity**: a color-coded log, the latest 100 rows of `activity_log`, kept across restarts. Admin actions are in blue, and each row is tagged with its order.
 
 Anything that restarts the controller (Reboot, WiFi update or reset, OTA) marks it offline the moment it announces the restart, so the buy page and checkout close until it reconnects instead of taking payments it can't unlock for. Those actions also ask for confirmation if a customer order is in progress (pending, paid or dispensing).
 
@@ -176,10 +195,11 @@ onigiri-fridge-phase1/
 │   │   ├── orderStore.js        # Orders: CRUD, stats, event dedup, SSE registry
 │   │   ├── itemStore.js         # Items catalog: CRUD, stock decrement/restore
 │   │   ├── mqttClient.js        # MQTT connection, HMAC signing, event tracking
-│   │   ├── deviceStore.js       # Registered fridges, test mode
+│   │   ├── deviceStore.js       # Registered fridges, test mode, pause
+│   │   ├── availability.js      # Can the fridge take an order, and why not
 │   │   ├── square.js            # Payment links, order lookup, refunds
 │   │   └── routes/
-│   │       ├── buy.js           # GET /buy/:device_id — item picker + checkout
+│   │       ├── buy.js           # GET /buy/:device_id — item picker + checkout, or "back shortly"
 │   │       ├── checkout.js      # POST /api/checkout
 │   │       ├── webhook.js       # POST /webhooks/square (+ /square-sandbox)
 │   │       ├── thankyou.js      # GET /thank-you — live status page

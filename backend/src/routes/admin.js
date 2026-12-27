@@ -14,7 +14,7 @@ const {
   getCategories, getCategory, createCategory, renameCategory, moveCategory, deleteCategory,
 } = require('../itemStore');
 const { createRefund, sandboxConfigured, sandboxWebhookUrl } = require('../square');
-const { getDevice, isTestOn, setTestMode, TEST_MODE_MINUTES } = require('../deviceStore');
+const { getDevice, isTestOn, setTestMode, TEST_MODE_MINUTES, getPause, setPaused, PAUSE_NOTE_MAX } = require('../deviceStore');
 const { US_TIMEZONES, getSettings, setSetting, normalizeClosedDates, closures } = require('../settingsStore');
 const { setLocation, getWeatherInsights } = require('../weather');
 
@@ -216,7 +216,10 @@ router.get('/', (req, res) => {
     .seg button[aria-pressed="true"] { background: #fff; color: #111; box-shadow: 0 1px 3px rgba(0,0,0,0.12); }
     #insightsTab[data-view="sales"]   [data-view]:not([data-view="sales"]),
     #insightsTab[data-view="stock"]   [data-view]:not([data-view="stock"]),
-    #insightsTab[data-view="weather"] [data-view]:not([data-view="weather"]) { display: none; }
+    #insightsTab[data-view="weather"] [data-view]:not([data-view="weather"]),
+    #deviceTab[data-view="fridge"]    [data-view]:not([data-view="fridge"]),
+    #deviceTab[data-view="store"]     [data-view]:not([data-view="store"]),
+    #deviceTab[data-view="activity"]  [data-view]:not([data-view="activity"]) { display: none; }
     #rangeChips { margin-bottom: 0; }
     .tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1.1rem 0.75rem; }
     .tile-num { font-size: 1.2rem; font-weight: 700; line-height: 1.1; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
@@ -321,8 +324,10 @@ router.get('/', (req, res) => {
       border-radius: 999px; padding: 0.25rem 0.6rem; font-size: 0.72rem; font-weight: 700;
       white-space: nowrap; flex-shrink: 0; text-decoration: none;
     }
-    .test-state { font-weight: 600; font-size: 0.92rem; margin-bottom: 0.75rem; }
+    .test-state { font-weight: 600; font-size: 0.92rem; color: #999; }
     .test-state.on { color: #6b4e00; }
+    .paused-pill, .test-state.paused { color: #c00; }
+    .paused-pill { background: #fde8e8; }
     #loadMoreBtn { margin-top: 0.75rem; }
 
     /* Items */
@@ -358,13 +363,34 @@ router.get('/', (req, res) => {
     .cat-move-btn { padding: 0.5rem 0.6rem; }
 
     /* Device */
-    .event-list { list-style: none; display: flex; flex-direction: column; max-height: 260px; overflow-y: auto; }
+    .event-list { list-style: none; display: flex; flex-direction: column; }
     .event-item { display: flex; align-items: flex-start; gap: 0.5rem; padding: 0.4rem 0; border-top: 1px solid #f0f0f0; font-size: 0.83rem; }
     .event-item:first-child { border-top: none; }
     .event-item .event-dot { margin-top: 0.4em; }
     .event-dot  { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
     .event-name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
     .event-meta { display: block; color: #aaa; font-size: 0.75rem; margin-top: 0.1rem; }
+    .fridge-status { display: flex; align-items: center; gap: 0.65rem; }
+    .setting-rows { margin-top: 1.1rem; border-top: 1px solid #f0f0ea; }
+    .setting-row {
+      display: flex; align-items: center; gap: 0.75rem; background: none; color: #111;
+      border-radius: 0; padding: 0.9rem 0; border-bottom: 1px solid #f0f0ea;
+      font-weight: 400; font-size: 0.9rem; text-align: left;
+    }
+    .setting-row:hover:not(:disabled) { opacity: 0.7; }
+    .setting-label { flex-shrink: 0; color: #666; }
+    .setting-value { flex: 1; min-width: 0; text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .chev { color: #bbb; font-size: 1.2rem; line-height: 1; transition: transform 0.15s; }
+    .setting-row[aria-expanded="true"] .chev { transform: rotate(90deg); }
+    .setting-panel { padding: 0.9rem 0 1.1rem; border-bottom: 1px solid #f0f0ea; }
+    .panel-note { margin: 0 0 0.9rem; }
+    .panel-note:empty { display: none; }
+    details.more { margin-top: 1.1rem; border-top: 1px solid #f0f0ea; padding-top: 0.9rem; }
+    details.more summary { cursor: pointer; font-size: 0.85rem; font-weight: 600; color: #555; list-style: none; }
+    details.more summary::-webkit-details-marker { display: none; }
+    details.more summary::after { content: '\\203A'; display: inline-block; margin-left: 0.4rem; color: #bbb; transition: transform 0.15s; }
+    details.more[open] summary::after { transform: rotate(90deg); }
+    details.more[open] summary { margin-bottom: 0.75rem; }
     .card.danger { border: 1.5px solid #f5c0c0; }
     .card.danger h2 { color: #c00; }
     .danger-item + .danger-item { border-top: 1px solid #f7e0e0; margin-top: 1rem; padding-top: 1rem; }
@@ -394,6 +420,7 @@ router.get('/', (req, res) => {
         <div class="status-sub"  id="lastSeenText"></div>
       </div>
       <a class="test-pill" id="testPill" href="#device" hidden>TEST</a>
+      <a class="test-pill paused-pill" id="pausedPill" href="#device" hidden>PAUSED</a>
       <button class="icon-btn" id="refreshBtn" title="Refresh" aria-label="Refresh">&#x21BB;</button>
     </div>
   </header>
@@ -578,57 +605,66 @@ router.get('/', (req, res) => {
       </div>
     </section>
 
-    <section class="tab" data-tab="device" hidden>
-      <div class="card">
-        <h2>Device</h2>
-        <dl class="kv">
-          <dt>Status</dt>    <dd id="infoStatus">&#x2014;</dd>
-          <dt>Last seen</dt> <dd id="infoLastSeen">&#x2014;</dd>
-          <dt>Network</dt>   <dd id="infoNetwork">&#x2014;</dd>
-          <dt>Signal</dt>    <dd id="infoSignal">&#x2014;</dd>
-          <dt>Firmware</dt>  <dd id="infoFirmware">&#x2014;</dd>
-        </dl>
+    <!-- Device: three views, switched like Insights' (cards carry data-view,
+         CSS shows the current view's): Fridge (connection, test mode,
+         restarts), Store (hours, weather location) and Activity. -->
+    <section class="tab" data-tab="device" id="deviceTab" data-view="fridge" hidden>
+      <div class="seg" id="deviceViews" role="group" aria-label="Device view">
+        <button data-show="fridge" aria-pressed="true">Fridge</button>
+        <button data-show="store" aria-pressed="false">Store</button>
+        <button data-show="activity" aria-pressed="false">Activity</button>
       </div>
 
-      <div class="card" id="testCard">
-        <h2>Test mode</h2>
-        <p class="status-sub" style="margin:0 0 0.75rem">Sends this fridge&rsquo;s checkouts to Square&rsquo;s sandbox, so you can buy with the test card 4111 1111 1111 1111 (any expiry, CVV and ZIP) and nothing is charged. The fridge still unlocks, so anyone who scans the QR code while it&rsquo;s on can do the same. Test orders don&rsquo;t change stock or sales figures. Switches itself off after <span id="testMinutes">30</span> minutes.</p>
-        <p class="test-state" id="testState">Off</p>
-        <button id="testBtn">Turn on</button>
-        <p class="msg" id="testMsg"></p>
-        <p class="hint" id="testSetup" style="margin:0.75rem 0 0" hidden>Not set up yet: add SQUARE_SANDBOX_ACCESS_TOKEN, SQUARE_SANDBOX_LOCATION_ID and SQUARE_SANDBOX_WEBHOOK_SIGNATURE_KEY in Railway, from the Square Developer Dashboard (Sandbox).</p>
-        <h3 class="item-group-heading chart-heading">Sandbox webhook</h3>
-        <p class="status-sub" style="margin:0 0 0.4rem">In the Square Developer Dashboard, under Sandbox &rarr; Webhooks, subscribe to payment.updated at exactly:</p>
-        <p class="mono" id="testWebhookUrl">&#x2014;</p>
-        <button class="secondary" id="clearTestOrdersBtn" style="margin-top:1rem">Delete test orders</button>
-        <p class="msg" id="clearTestOrdersMsg"></p>
-      </div>
+      <!-- WiFi, firmware and broker are rows showing what's in use; tapping
+           one opens its form beneath it, one at a time. -->
+      <div class="card" data-view="fridge">
+        <h2>Fridge</h2>
+        <div class="fridge-status">
+          <span class="dot" id="infoDot"></span>
+          <div>
+            <p class="status-main" id="infoStatus">&#x2014;</p>
+            <p class="status-sub" id="infoLastSeen"></p>
+          </div>
+        </div>
+        <div class="setting-rows">
+          <button class="setting-row" aria-expanded="false" aria-controls="wifiPanel">
+            <span class="setting-label">WiFi</span>
+            <span class="setting-value" id="infoNetwork">&#x2014;</span>
+            <span class="chev" aria-hidden="true">&#x203A;</span>
+          </button>
+          <div class="setting-panel" id="wifiPanel" hidden>
+            <p class="status-sub panel-note" id="infoSignal"></p>
+            <label class="field-label" for="wifiSsid">Change network</label>
+            <input type="text"     id="wifiSsid" placeholder="Network name (SSID)" autocomplete="off">
+            <input type="password" id="wifiPass" placeholder="Password" autocomplete="new-password">
+            <button id="wifiBtn">Update WiFi</button>
+            <p class="msg" id="wifiMsg"></p>
+          </div>
 
-      <div class="card">
-        <h2>Change WiFi network</h2>
-        <input type="text"     id="wifiSsid" placeholder="Network name (SSID)" autocomplete="off">
-        <input type="password" id="wifiPass" placeholder="Password" autocomplete="new-password">
-        <button id="wifiBtn">Update WiFi</button>
-        <p class="msg" id="wifiMsg"></p>
-      </div>
+          <button class="setting-row" aria-expanded="false" aria-controls="otaPanel">
+            <span class="setting-label">Firmware</span>
+            <span class="setting-value" id="infoFirmware">&#x2014;</span>
+            <span class="chev" aria-hidden="true">&#x203A;</span>
+          </button>
+          <div class="setting-panel" id="otaPanel" hidden>
+            <label class="field-label" for="otaUrl">Update from a firmware file&rsquo;s URL</label>
+            <input type="url" id="otaUrl" placeholder="https://github.com/.../firmware.bin">
+            <button id="otaBtn">Push Update</button>
+            <p class="msg" id="otaMsg"></p>
+          </div>
 
-      <div class="card">
-        <h2>Firmware update</h2>
-        <input type="url" id="otaUrl" placeholder="https://github.com/.../firmware.bin">
-        <button id="otaBtn">Push Update</button>
-        <p class="msg" id="otaMsg"></p>
-      </div>
-
-      <div class="card" id="brokerCard">
-        <h2>MQTT broker</h2>
-        <dl class="kv">
-          <dt>In use</dt> <dd id="brokerInUse">&#x2014;</dd>
-        </dl>
-        <p class="msg" id="brokerMove"></p>
-        <button class="secondary" id="brokerOpenBtn" style="margin-top:0.75rem">Move to another broker</button>
-        <div id="brokerForm" hidden style="margin-top:0.75rem">
-          <p class="hint">The fridge restarts onto the new broker and keeps it only once the server reaches it there. If anything goes wrong it comes back to this one by itself, within about 5 minutes.</p>
-          <label class="field-label" for="brokerHost">New broker</label>
+          <button class="setting-row" aria-expanded="false" aria-controls="brokerPanel">
+            <span class="setting-label">MQTT broker</span>
+            <span class="setting-value" id="infoBroker">&#x2014;</span>
+            <span class="chev" aria-hidden="true">&#x203A;</span>
+          </button>
+          <div class="setting-panel" id="brokerPanel" hidden>
+            <dl class="kv">
+              <dt>In use</dt> <dd id="brokerInUse">&#x2014;</dd>
+            </dl>
+            <p class="msg" id="brokerMove"></p>
+            <p class="hint" style="margin-top:0.9rem">Moving to another broker: the fridge restarts onto it and keeps it only once the server reaches it there. If anything goes wrong it comes back to this one by itself, within about 5 minutes.</p>
+            <label class="field-label" for="brokerHost">New broker</label>
           <input type="text" id="brokerHost" placeholder="Host, e.g. xxxx.emqxsl.com" autocomplete="off" autocapitalize="none" spellcheck="false">
           <input type="number" id="brokerPort" placeholder="Port" value="8883" min="1" max="65535" inputmode="numeric">
           <label class="field-label" for="brokerServerUser">Server&rsquo;s login</label>
@@ -639,11 +675,55 @@ router.get('/', (req, res) => {
           <input type="password" id="brokerFridgePass" placeholder="Password" autocomplete="new-password">
           <button id="brokerBtn">Test logins &amp; move</button>
           <p class="msg" id="brokerMsg"></p>
+          </div>
         </div>
       </div>
 
-      <div class="card" id="storeCard">
-        <h2>Store</h2>
+      <div class="card" id="pauseCard" data-view="fridge">
+        <div class="card-head">
+          <h2>Pause sales</h2>
+          <span class="test-state" id="pauseState">Off</span>
+        </div>
+        <p class="status-sub" style="margin:0 0 0.75rem">Stops new orders and shows customers a &ldquo;back shortly&rdquo; page, for restocking, cleaning or a problem with the fridge. Orders already being paid still go through, and Unlock on Home still works.</p>
+        <input type="text" id="pauseNote" maxlength="120" autocomplete="off" placeholder="Note for customers (optional), e.g. Restocking, back at 3" aria-label="Note for customers">
+        <button id="pauseBtn">Pause sales</button>
+        <button class="secondary" id="pauseNoteBtn" style="margin-top:0.6rem" hidden>Update note</button>
+        <p class="msg" id="pauseMsg"></p>
+      </div>
+
+      <div class="card" id="testCard" data-view="fridge">
+        <div class="card-head">
+          <h2>Test mode</h2>
+          <span class="test-state" id="testState">Off</span>
+        </div>
+        <p class="status-sub" style="margin:0 0 0.75rem">Sends this fridge&rsquo;s checkouts to Square&rsquo;s sandbox, so you can buy with the test card 4111 1111 1111 1111 (any expiry, CVV and ZIP) and nothing is charged. The fridge still unlocks, so anyone who scans the QR code while it&rsquo;s on can do the same. Test orders don&rsquo;t change stock or sales figures. Switches itself off after <span id="testMinutes">30</span> minutes.</p>
+        <button id="testBtn">Turn on</button>
+        <p class="msg" id="testMsg"></p>
+        <details class="more" id="testMore">
+          <summary>Setup &amp; test orders</summary>
+          <p class="hint" id="testSetup" hidden>Not set up yet: add SQUARE_SANDBOX_ACCESS_TOKEN, SQUARE_SANDBOX_LOCATION_ID and SQUARE_SANDBOX_WEBHOOK_SIGNATURE_KEY in Railway, from the Square Developer Dashboard (Sandbox).</p>
+          <p class="status-sub" style="margin:0 0 0.4rem">Sandbox webhook: in the Square Developer Dashboard, under Sandbox &rarr; Webhooks, subscribe to payment.updated at exactly:</p>
+          <p class="mono" id="testWebhookUrl">&#x2014;</p>
+          <button class="secondary" id="clearTestOrdersBtn" style="margin-top:1rem">Delete test orders</button>
+          <p class="msg" id="clearTestOrdersMsg"></p>
+        </details>
+      </div>
+
+      <div class="card danger" data-view="fridge">
+        <h2>Danger zone</h2>
+        <div class="danger-item">
+          <button class="danger-btn" id="rebootBtn">&#x1F504; Reboot device</button>
+          <p class="msg" id="rebootMsg"></p>
+        </div>
+        <div class="danger-item">
+          <p class="hint">Erases the saved WiFi and reboots into the &ldquo;FridgeSetup&rdquo; hotspot. The fridge stays offline until it&rsquo;s set up again.</p>
+          <button class="danger-btn" id="wifiResetBtn">&#x26A0;&#xFE0F; Reset WiFi &amp; enter setup mode</button>
+          <p class="msg" id="wifiResetMsg"></p>
+        </div>
+      </div>
+
+      <div class="card" id="storeCard" data-view="store">
+        <h2>Hours</h2>
         <h3 class="item-group-heading">Time zone</h3>
         <label class="field-label" for="tzSelect">When &ldquo;Today&rdquo; starts for sales stats</label>
         <select id="tzSelect"></select>
@@ -671,8 +751,10 @@ router.get('/', (req, res) => {
         </div>
         <button class="secondary" id="closedAddBtn">Add closed dates</button>
         <p class="msg" id="closedDatesMsg"></p>
+      </div>
 
-        <h3 class="item-group-heading chart-heading">Weather location</h3>
+      <div class="card" data-view="store">
+        <h2>Weather location</h2>
         <p class="status-sub" style="margin:0 0 0.75rem">Where the fridge is, for weather from the National Weather Service (US only). Each finished day&rsquo;s weather is recorded from the nearest airport station.</p>
         <p class="wx-place" id="wxPlace">Not set</p>
         <div class="wx-zip">
@@ -683,27 +765,18 @@ router.get('/', (req, res) => {
         <p class="msg" id="wxMsg"></p>
       </div>
 
-      <div class="card">
-        <h2>Activity</h2>
-        <div id="eventLog"><p class="empty">No events yet.</p></div>
-      </div>
-
-      <div class="card danger">
+      <div class="card danger" data-view="store">
         <h2>Danger zone</h2>
-        <div class="danger-item">
-          <button class="danger-btn" id="rebootBtn">&#x1F504; Reboot device</button>
-          <p class="msg" id="rebootMsg"></p>
-        </div>
-        <div class="danger-item">
-          <p class="hint">Erases the saved WiFi and reboots into the &ldquo;FridgeSetup&rdquo; hotspot. The fridge stays offline until it&rsquo;s set up again.</p>
-          <button class="danger-btn" id="wifiResetBtn">&#x26A0;&#xFE0F; Reset WiFi &amp; enter setup mode</button>
-          <p class="msg" id="wifiResetMsg"></p>
-        </div>
         <div class="danger-item">
           <p class="hint">Deletes every order, including the history the sales stats are based on.</p>
           <button class="danger-btn" id="clearOrdersBtn">Clear all orders</button>
           <p class="msg" id="clearOrdersMsg"></p>
         </div>
+      </div>
+
+      <div class="card" data-view="activity">
+        <h2>Activity</h2>
+        <div id="eventLog"><p class="empty">No events yet.</p></div>
       </div>
 
       <button class="secondary" id="logoutBtn">Sign out</button>
@@ -898,6 +971,64 @@ router.get('/', (req, res) => {
     showTab(tab);
   }
 
+  // ── Views within a tab ──────────────────────────────────────────────────────
+  // A tab's .seg buttons (data-show) pick which of its cards (data-view)
+  // show; CSS does the hiding. The choice is remembered. Returns a function
+  // that switches view from code, for links into a view.
+  function viewSwitch(tabId, segId, storageKey) {
+    var tab   = document.getElementById(tabId);
+    var seg   = document.getElementById(segId);
+    var views = Array.prototype.map.call(seg.querySelectorAll('button'), function(b) { return b.getAttribute('data-show'); });
+    var current = views[0];
+    try { current = localStorage.getItem(storageKey) || current; } catch (e) {}
+    if (views.indexOf(current) === -1) current = views[0];
+
+    function show(view) {
+      current = view;
+      tab.setAttribute('data-view', view);
+      seg.querySelectorAll('button').forEach(function(b) {
+        b.setAttribute('aria-pressed', b.getAttribute('data-show') === view ? 'true' : 'false');
+      });
+      try { localStorage.setItem(storageKey, view); } catch (e) {}
+    }
+    show(current);
+
+    seg.addEventListener('click', function(e) {
+      var b = e.target.closest('button');
+      if (!b || b.getAttribute('data-show') === current) return;
+      show(b.getAttribute('data-show'));
+      scroller.scrollTop = 0;
+    });
+    return show;
+  }
+
+  var showDeviceView = viewSwitch('deviceTab', 'deviceViews', 'deviceView');
+
+  // The Fridge card's rows: tapping one opens its form and closes any other.
+  var settingRows = document.querySelectorAll('.setting-row');
+  settingRows.forEach(function(row) {
+    row.addEventListener('click', function() {
+      var open = row.getAttribute('aria-expanded') !== 'true';
+      settingRows.forEach(function(r) {
+        var on = r === row && open;
+        r.setAttribute('aria-expanded', on ? 'true' : 'false');
+        document.getElementById(r.getAttribute('aria-controls')).hidden = !on;
+      });
+    });
+  });
+
+  // The header's PAUSED pill leads to the Pause sales card.
+  document.getElementById('pausedPill').addEventListener('click', function() {
+    showDeviceView('fridge');
+    setTimeout(function() { document.getElementById('pauseCard').scrollIntoView({ block: 'start' }); }, 50);
+  });
+
+  // The header's TEST pill leads to the Test mode card.
+  document.getElementById('testPill').addEventListener('click', function() {
+    showDeviceView('fridge');
+    setTimeout(function() { document.getElementById('testCard').scrollIntoView({ block: 'start' }); }, 50);
+  });
+
   // ── Status ──────────────────────────────────────────────────────────────────
 
   var lastStatus = null;   // the latest /admin/status response
@@ -906,20 +1037,22 @@ router.get('/', (req, res) => {
     api('GET', '/admin/status').then(function(d) {
       lastStatus = d;
       renderTest(d.test);
+      renderPause(d.pause);
       document.getElementById('dot').className          = 'dot ' + (d.online ? 'online' : 'offline');
       document.getElementById('statusText').textContent   = (d.online ? 'Online' : 'Offline') + ' — ' + DEVICEID;
       document.getElementById('lastSeenText').textContent = d.lastSeen ? 'Last seen ' + timeAgo(d.lastSeen) : '';
+      document.getElementById('infoDot').className        = 'dot ' + (d.online ? 'online' : 'offline');
       document.getElementById('infoStatus').textContent   = d.online ? 'Online' : 'Offline';
-      document.getElementById('infoLastSeen').textContent = d.lastSeen ? timeAgo(d.lastSeen) : '—';
+      document.getElementById('infoLastSeen').textContent = d.lastSeen ? 'Last seen ' + timeAgo(d.lastSeen) : 'Not seen since the server started';
+      // The fridge reports its network and firmware only when it starts up,
+      // so after a server restart they're unknown until its next restart.
       var w = d.wifi || {};
-      var signal = '—';
-      if (w.ssid) {
-        var qual = w.rssi >= -55 ? 'Excellent' : w.rssi >= -65 ? 'Good' : w.rssi >= -75 ? 'Fair' : 'Weak';
-        signal = qual + ' (' + w.rssi + ' dBm)';
-      }
-      document.getElementById('infoNetwork').textContent  = w.ssid || '—';
-      document.getElementById('infoSignal').textContent   = signal;
-      document.getElementById('infoFirmware').textContent = w.version ? 'v' + w.version : '—';
+      var qual = w.ssid ? (w.rssi >= -55 ? 'Excellent' : w.rssi >= -65 ? 'Good' : w.rssi >= -75 ? 'Fair' : 'Weak') : '';
+      document.getElementById('infoNetwork').textContent  = w.ssid ? w.ssid + ' \u00B7 ' + qual.toLowerCase() + ' signal' : 'Not reported yet';
+      document.getElementById('infoSignal').textContent   = w.ssid
+        ? 'Connected to ' + w.ssid + ', signal ' + qual.toLowerCase() + ' (' + w.rssi + ' dBm).'
+        : 'The fridge reports its network and firmware when it starts up, so they show after its next restart.';
+      document.getElementById('infoFirmware').textContent = w.version ? 'v' + w.version : 'Not reported yet';
     }).catch(function() {});
   }
 
@@ -933,18 +1066,22 @@ router.get('/', (req, res) => {
   }
 
   function renderTest(t) {
+    if (!t) return;   // a server from before test mode (only while a deploy rolls out)
     var pill  = document.getElementById('testPill');
     var state = document.getElementById('testState');
     pill.hidden = !t.on;
     if (t.on) pill.textContent = 'TEST \u00B7 ' + testMinutesLeft(t) + ' min';
-    state.textContent = t.on ? 'On \u2014 switches off in ' + testMinutesLeft(t) + ' min' : 'Off';
+    state.textContent = t.on ? 'On \u00B7 ' + testMinutesLeft(t) + ' min left' : 'Off';
     state.className   = 'test-state' + (t.on ? ' on' : '');
     testBtn.textContent = t.on ? 'Turn off' : 'Turn on for ' + t.minutes + ' minutes';
     testBtn.disabled    = !t.on && !t.sandbox_configured;
     document.getElementById('testMinutes').textContent    = t.minutes;
     document.getElementById('testSetup').hidden           = t.sandbox_configured;
     document.getElementById('testWebhookUrl').textContent = t.webhook_url || 'Set BASE_URL in Railway first';
+    // Setup details start open until the sandbox is set up.
+    if (!testMoreSet) { document.getElementById('testMore').open = !t.sandbox_configured; testMoreSet = true; }
   }
+  var testMoreSet = false;
 
   testBtn.addEventListener('click', function() {
     var on = !(lastStatus && lastStatus.test.on);
@@ -977,6 +1114,44 @@ router.get('/', (req, res) => {
       btn.disabled = false;
     });
   });
+
+  // ── Pause sales ─────────────────────────────────────────────────────────────
+
+  var pauseBtn     = document.getElementById('pauseBtn');
+  var pauseNoteBtn = document.getElementById('pauseNoteBtn');
+  var pauseNote    = document.getElementById('pauseNote');
+  var pauseMsg     = document.getElementById('pauseMsg');
+
+  function renderPause(p) {
+    if (!p) return;   // a server from before pausing (only while a deploy rolls out)
+    document.getElementById('pausedPill').hidden = !p.on;
+    var state = document.getElementById('pauseState');
+    state.textContent = p.on ? 'Paused ' + timeAgo(p.since) : 'Off';
+    state.className   = 'test-state' + (p.on ? ' paused' : '');
+    pauseBtn.textContent = p.on ? 'Resume sales' : 'Pause sales';
+    pauseNoteBtn.hidden  = !p.on;
+    // Show the saved note, unless it's being edited.
+    if (p.on && document.activeElement !== pauseNote) pauseNote.value = p.note || '';
+  }
+
+  function sendPause(on, done) {
+    pauseBtn.disabled = pauseNoteBtn.disabled = true;
+    api('POST', '/admin/pause', { on: on, note: pauseNote.value }).then(function() {
+      flashMsg(pauseMsg, 'msg ok', done, 4000);
+      if (!on) pauseNote.value = '';
+    }).catch(function(e) {
+      flashMsg(pauseMsg, 'msg err', e.message, 6000);
+    }).finally(function() {
+      pauseBtn.disabled = pauseNoteBtn.disabled = false;
+      refreshStatus();
+    });
+  }
+
+  pauseBtn.addEventListener('click', function() {
+    var on = !(lastStatus && lastStatus.pause && lastStatus.pause.on);
+    sendPause(on, on ? 'Sales paused. Customers see a \u201Cback shortly\u201D page.' : 'Sales resumed.');
+  });
+  pauseNoteBtn.addEventListener('click', function() { sendPause(true, 'Note updated.'); });
 
   // ── Charts ──────────────────────────────────────────────────────────────────
 
@@ -1103,28 +1278,7 @@ router.get('/', (req, res) => {
 
   // Sales / Stock / Weather. One request fills all three, so switching is
   // instant. Remembered, like the range.
-  var INSIGHT_VIEWS = ['sales', 'stock', 'weather'];
-  var insightsTab   = document.getElementById('insightsTab');
-  var insightsView  = 'sales';
-  try { insightsView = localStorage.getItem('insightsView') || 'sales'; } catch (e) {}
-  if (INSIGHT_VIEWS.indexOf(insightsView) === -1) insightsView = 'sales';
-
-  function showInsightsView(view) {
-    insightsView = view;
-    insightsTab.setAttribute('data-view', view);
-    document.querySelectorAll('#insightsViews button').forEach(function(b) {
-      b.setAttribute('aria-pressed', b.getAttribute('data-show') === view ? 'true' : 'false');
-    });
-    try { localStorage.setItem('insightsView', view); } catch (e) {}
-  }
-  showInsightsView(insightsView);
-
-  document.getElementById('insightsViews').addEventListener('click', function(e) {
-    var b = e.target.closest('button');
-    if (!b || b.getAttribute('data-show') === insightsView) return;
-    showInsightsView(b.getAttribute('data-show'));
-    scroller.scrollTop = 0;
-  });
+  viewSwitch('insightsTab', 'insightsViews', 'insightsView');
 
   function refreshInsights() {
     var req = ++insightsReq;
@@ -1506,8 +1660,9 @@ router.get('/', (req, res) => {
     renderWeatherItems(w);
   }
 
-  // Takes you to the Store card's location setting.
+  // Takes you to the weather location setting (Device → Store).
   document.getElementById('wxSetupBtn').addEventListener('click', function() {
+    showDeviceView('store');
     location.hash = 'device';
     setTimeout(function() { document.getElementById('wxPlace').scrollIntoView({ block: 'center' }); }, 50);
   });
@@ -2281,7 +2436,7 @@ router.get('/', (req, res) => {
   // each order's History. Admin actions get their own colour so it's easy to
   // spot who opened the fridge.
   var ACTIVITY_RED   = ['refund_failed', 'unlock_failed', 'checkout_failed', 'auth_failed', 'ota_failed', 'offline', 'unlock_timeout',
-                        'webhook_mode_mismatch', 'mqtt_update_failed', 'broker_move_failed'];
+                        'webhook_mode_mismatch', 'mqtt_update_failed', 'broker_move_failed', 'unlock_while_offline'];
   var ACTIVITY_AMBER = ['late_payment', 'out_of_stock', 'refund_issued', 'started', 'ota_start', 'rebooting', 'wifi_updating', 'wifi_reset',
                         'test_mode_off'];
   var ACTIVITY_GREEN = ['paid', 'complete', 'unlocked', 'online', 'ota_complete'];
@@ -2344,6 +2499,10 @@ router.get('/', (req, res) => {
       case 'orders_cleared':     text = 'Admin deleted all orders (' + d.count + ')'; break;
       case 'test_orders_cleared': text = 'Admin deleted test orders (' + d.count + ')'; break;
       case 'test_mode_on':       text = 'Admin turned on test mode (Square sandbox)'; break;
+      case 'sales_paused':       text = 'Admin paused sales' + (d.note ? ' &#x2014; &#x201C;' + escapeAttr(d.note) + '&#x201D;' : ''); break;
+      case 'pause_note_changed': text = 'Admin changed the pause note' + (d.note ? ' to &#x201C;' + escapeAttr(d.note) + '&#x201D;' : ' (removed it)'); break;
+      case 'sales_resumed':      text = 'Admin resumed sales'; break;
+      case 'unlock_while_offline': text = 'Paid while the fridge was offline &#x2014; the unlock may not have reached it'; break;
       case 'test_mode_off':      text = d.expired ? 'Test mode switched itself off' : 'Admin turned off test mode'; break;
       case 'webhook_mode_mismatch': text = (d.sandbox ? 'Sandbox' : 'Live') + ' payment came in for a ' + (d.sandbox ? 'live' : 'test') + ' order &#x2014; ignored'; break;
       default:                   text = escapeAttr(r.event).replace(/_/g, ' ');
@@ -2514,16 +2673,11 @@ router.get('/', (req, res) => {
         el.className = 'msg err'; el.innerHTML = 'Move to ' + escapeAttr(m.host) + ' failed: ' + escapeAttr(m.error);
       }
       document.getElementById('brokerBtn').disabled = !!step;
+      document.getElementById('infoBroker').textContent = step ? 'Moving to ' + m.host + '\u2026' : (b.host || '\u2014');
       clearTimeout(brokerTimer);
       if (step && activeTab === 'device') brokerTimer = setTimeout(refreshBroker, 3000);
     }).catch(function() {});
   }
-
-  document.getElementById('brokerOpenBtn').addEventListener('click', function() {
-    var form = document.getElementById('brokerForm');
-    form.hidden = !form.hidden;
-    this.textContent = form.hidden ? 'Move to another broker' : 'Cancel';
-  });
 
   document.getElementById('brokerBtn').addEventListener('click', function() {
     var btn = this;
@@ -2696,7 +2850,37 @@ router.get('/status', requireAdmin, (req, res) => {
       sandbox_configured: sandboxConfigured(),
       webhook_url:        sandboxWebhookUrl(),
     },
+    pause: (() => {
+      const p = getPause(device_id);
+      return { on: !!p, since: p?.since ?? null, note: p?.note ?? null };
+    })(),
   });
+});
+
+// Pause sales: the buy page shows a "back shortly" page (with the note, if
+// any) and checkout refuses, until resumed. Admin unlock still works, for
+// restocking, and orders already being paid still go through. { on: true }
+// while paused just changes the note.
+router.post('/pause', requireAdmin, async (req, res) => {
+  const on   = req.body?.on === true;
+  const note = typeof req.body?.note === 'string' ? req.body.note.trim() : '';
+  if (note.length > PAUSE_NOTE_MAX) return res.status(400).json({ error: `Keep the note under ${PAUSE_NOTE_MAX} characters` });
+  const device_id = DEVICE_ID();
+  try {
+    const wasPaused = !!getPause(device_id);
+    const device = await setPaused(device_id, on, note);
+    if (!device) return res.status(404).json({ error: `No fridge called "${device_id}"` });
+    if (on || wasPaused) {
+      await logActivity({
+        device_id, source: 'admin',
+        event: !on ? 'sales_resumed' : wasPaused ? 'pause_note_changed' : 'sales_paused',
+        detail: on && device.pause_note ? { note: device.pause_note } : null,
+      });
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 // Test mode: the fridge's checkouts go to Square's sandbox for
