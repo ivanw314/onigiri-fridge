@@ -44,7 +44,8 @@ function squareWebhook(sandbox) {
 async function handleSquareWebhook(req, sandbox) {
   // 2. Verify the HMAC signature — must happen before any business logic
   if (!verifySquareSignature(req, webhookConfig(sandbox))) {
-    console.warn('[WEBHOOK] Signature verification failed — ignoring');
+    const type = String(req.body?.type || 'event').replace(/[^\w.]/g, '').slice(0, 40);
+    console.warn(`[WEBHOOK] ${sandbox ? 'Sandbox' : 'Live'} ${type} failed the signature check: ${signatureHint(req, sandbox)}. Ignoring it.`);
     return;
   }
 
@@ -224,6 +225,12 @@ function verifySquareSignature(req, { key: signatureKey, url: notificationUrl })
     return process.env.NODE_ENV !== 'production';
   }
 
+  return signatureMatches(req, signatureKey, notificationUrl);
+}
+
+function signatureMatches(req, signatureKey, notificationUrl) {
+  const sigHeader = req.headers['x-square-hmacsha256-signature'];
+  if (!sigHeader || !signatureKey || !notificationUrl) return false;
   const rawBody  = req.rawBody?.toString('utf8') ?? JSON.stringify(req.body);
   const expected = crypto
     .createHmac('sha256', signatureKey)
@@ -238,6 +245,41 @@ function verifySquareSignature(req, { key: signatureKey, url: notificationUrl })
   } catch {
     return false; // buffers were different lengths
   }
+}
+
+// Why a webhook failed its signature check, for the log: tries the usual
+// mix-ups and names the one that fits. Mentions URLs and variable names
+// only, never a key.
+function signatureHint(req, sandbox) {
+  if (!req.headers['x-square-hmacsha256-signature']) return 'it has no signature header, so it isn’t from Square';
+  const mine   = webhookConfig(sandbox);
+  const other  = webhookConfig(!sandbox);
+  const keyVar = sandbox ? 'SQUARE_SANDBOX_WEBHOOK_SIGNATURE_KEY' : 'SQUARE_WEBHOOK_SIGNATURE_KEY';
+  const where  = sandbox ? 'Sandbox' : 'Production';
+  if (!mine.key || !mine.url) return `${keyVar} or the webhook URL isn’t set`;
+
+  // Square signs the subscription's URL exactly as entered.
+  const variants = new Set();
+  for (const u of [mine.url, other.url].filter(Boolean)) {
+    for (const v of [u, u.replace(/^https:/, 'http:'), u.replace(/^http:/, 'https:')]) {
+      variants.add(v); variants.add(v.endsWith('/') ? v.replace(/\/+$/, '') : v + '/');
+      variants.add(v.replace('/webhooks/square-sandbox', '/webhooks/square'));
+      variants.add(v.replace(/\/webhooks\/square(\/?)$/, '/webhooks/square-sandbox$1'));
+    }
+  }
+  variants.delete(mine.url);
+  for (const u of variants) {
+    if (signatureMatches(req, mine.key, u)) {
+      return `the subscription's URL is ${u}, but this server expects exactly ${mine.url}. Change the URL in Square (${where} → Webhooks) to match`;
+    }
+  }
+  if (signatureMatches(req, other.key, mine.url) || [...variants].some((u) => signatureMatches(req, other.key, u))) {
+    return `it's signed with the ${sandbox ? 'live' : 'sandbox'} webhook's key, so it comes from a ${sandbox ? 'Production' : 'Sandbox'} subscription that points at this ${sandbox ? 'sandbox' : 'live'} URL`;
+  }
+  if (other.key && mine.key === other.key) {
+    return `${keyVar} is the same as the ${sandbox ? 'live' : 'sandbox'} key. Copy the signature key of the ${where} subscription instead`;
+  }
+  return `${keyVar} doesn't match the signature key of the ${where} subscription for ${mine.url}. Copy its Signature key into ${keyVar} again (no spaces or quotes)`;
 }
 
 module.exports = router;

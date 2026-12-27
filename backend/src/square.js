@@ -26,15 +26,20 @@ function creds(sandbox) {
 // What Square signs each webhook with: the subscription's signature key and
 // the exact URL it posts to. The sandbox subscription is a separate one, set
 // up under Sandbox in the Square Developer Dashboard.
+// Trimmed, as a space or newline pasted along with a key breaks every
+// signature check.
+const envValue = (name) => (process.env[name] || '').trim() || undefined;
+
 function sandboxWebhookUrl() {
-  if (process.env.SQUARE_SANDBOX_WEBHOOK_URL) return process.env.SQUARE_SANDBOX_WEBHOOK_URL;
-  return process.env.BASE_URL ? `${process.env.BASE_URL.replace(/\/+$/, '')}/webhooks/square-sandbox` : null;
+  if (envValue('SQUARE_SANDBOX_WEBHOOK_URL')) return envValue('SQUARE_SANDBOX_WEBHOOK_URL');
+  const base = envValue('BASE_URL');
+  return base ? `${base.replace(/\/+$/, '')}/webhooks/square-sandbox` : null;
 }
 
 function webhookConfig(sandbox) {
   return sandbox
-    ? { key: process.env.SQUARE_SANDBOX_WEBHOOK_SIGNATURE_KEY, url: sandboxWebhookUrl() }
-    : { key: process.env.SQUARE_WEBHOOK_SIGNATURE_KEY,         url: process.env.SQUARE_WEBHOOK_URL };
+    ? { key: envValue('SQUARE_SANDBOX_WEBHOOK_SIGNATURE_KEY'), url: sandboxWebhookUrl() }
+    : { key: envValue('SQUARE_WEBHOOK_SIGNATURE_KEY'),         url: envValue('SQUARE_WEBHOOK_URL') };
 }
 
 // Test mode can only be turned on once every sandbox setting is there.

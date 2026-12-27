@@ -165,6 +165,7 @@ The admin panel's Device tab can put a fridge in test mode for 30 minutes, after
 
 - It needs the `SQUARE_SANDBOX_*` env vars and a webhook subscription under Sandbox in the Square Developer Dashboard, pointing at `/webhooks/square-sandbox` (the Test mode card shows the exact URL). The `SQUARE_*` vars stay the live ones.
 - Each order records the mode it was placed in (`orders.sandbox`), so a refund after test mode ends still goes to the sandbox, and a payment from the other mode is logged and ignored.
+- A webhook that fails its signature check is logged with the likely reason: the URL Square signs differs (it names both), it came from the other mode's subscription, the sandbox key is a copy of the live one, or the key just doesn't match. Keys are never logged, and spaces or newlines pasted around them are ignored.
 - Test orders don't change stock or sell-outs, and are left out of Home stats and Insights. They show in Orders with a test badge and can be deleted together.
 - The buy page shows a test-mode banner. If test mode turns on or off after the page loaded, Pay reloads the page instead of starting a checkout in the wrong mode. Ending test mode cancels any test checkout still open.
 
