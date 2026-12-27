@@ -1,4 +1,5 @@
 'use strict';
+const { redactFirmwareUrl } = require('./firmwareStore');
 const mqtt = require('mqtt');
 const crypto = require('crypto');
 const { EventEmitter } = require('events');
@@ -215,7 +216,8 @@ function publishLock(device_id) {
 }
 
 function publishOTA(device_id, url) {
-  sendCommand(device_id, { cmd: 'ota', url }, `OTA / ${url}`);
+  // The log line leaves out the token of a firmware link from this server.
+  sendCommand(device_id, { cmd: 'ota', url }, `OTA / ${redactFirmwareUrl(url)}`);
 }
 
 function publishUnlock(device_id, order_id) {

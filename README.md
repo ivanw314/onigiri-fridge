@@ -90,6 +90,16 @@ pio device monitor       # serial monitor (115200 baud)
 
 Upload/monitor ports default to `/dev/tty.usbserial-0001` in [platformio.ini](platformio.ini) — override to match your system.
 
+### Over-the-air updates
+
+`secrets.h` is compiled into the firmware, so a `firmware.bin` holds the device secret and the fridge's broker login in plain text. Don't put it anywhere public (GitHub releases of this repo are public). Instead:
+
+1. Bump `FIRMWARE_VERSION` in `src/main.cpp` and run `pio run`.
+2. Admin panel → Device → Firmware → **Choose firmware file**, and pick `.pio/build/esp32dev/firmware.bin`. The server checks it's an ESP32 firmware image, reads its version (from the `onigiri-fridge-firmware/<version>` tag that 1.1.0 and later carry), and keeps it in Postgres, replacing any earlier upload.
+3. **Push Update**. The fridge downloads the file from `/firmware/<token>.bin`, an unguessable link that stops working an hour after the upload, then flashes it and restarts. Each download is logged in Activity, and one by anything other than the fridge is flagged. The link's token stays out of the logs.
+
+"Use a link instead" still takes any HTTPS URL.
+
 ## Backend (`backend/`)
 
 Node.js/Express on Railway. MQTT over TLS (the broker saved by the admin panel's broker move, else the `HIVEMQ_*` env vars, named for the broker this started on), Postgres, Square Payments.
@@ -106,6 +116,8 @@ Node.js/Express on Railway. MQTT over TLS (the broker saved by the admin panel's
 | `src/settingsStore.js` | Store-wide admin settings (time zone, closed weekdays and dates, weather location) |
 | `src/deviceStore.js` | The registered fridges (`devices` table), each one's test-mode timer and sales pause |
 | `src/availability.js` | Whether a fridge can take an order right now, and if not why: sales paused, restarting, updating, WiFi setup or offline |
+| `src/firmwareStore.js` | Firmware files uploaded for OTA (`firmware_files` table): checks the image, reads its version, private links that expire after an hour |
+| `src/routes/firmware.js` | `GET /firmware/:token.bin` — serves the uploaded firmware to the fridge and logs each download |
 | `src/weather.js` | National Weather Service forecast, and each finished day's weather recorded into `weather_days` for Insights |
 | `data/zip-centroids.csv.gz` | ZIP code → lat/lon for the weather location, from the Census Bureau's 2024 Gazetteer ZIP Code Tabulation Areas (public domain) |
 | `src/routes/buy.js` | `GET /buy/:device_id` — multi-item storefront, or a "back shortly" page while the fridge can't take orders; `GET /buy/:device_id/status` (available, and whether the fridge is connected) for the buy and thank-you pages to poll |
@@ -168,7 +180,7 @@ Installable PWA, Bearer-token auth (`ADMIN_SECRET`), persistent login via localS
   - **Stock**, each card on a fixed window: the restock forecast (each active item's sales per open day over the last 14 days and how many days its stock will last, stepping over closed days; plus a line when rain is likely on an open day and rain has made a real difference to sales), and sell-outs over the last 30 days (open days each item ran out — a sale took its last unit — or stayed out all day, and when it usually ran out; recorded in `sellouts` since this was deployed, and setting stock to 0 by hand doesn't count).
   - **Weather**, over every recorded day: the next five days' forecast; the last 7 open days one by one (weather, high, orders); then comparisons that are all made within a weekday, so busy or quiet weekdays don't skew them: orders on rainy days against dry days of the same weekday, once 5 rainy days fall on a weekday with 2+ dry days (rainy = rain or snow seen in 2+ hours between 7 AM and 7 PM); orders by daily high in 10°F bands, each day against the other days on its weekday; and per item, units in rain and on warmer days (the upper half of recorded highs) against dry or cooler days of the same weekday, with the biggest swing called out. Until a location is set it just points to Device → Store. Weather comes from the free National Weather Service API (US only, no key), which only keeps a week of observations, so the backend records each finished day hourly from the nearest airport station (backfilling the past week when the location is set).
 - **Device**, in three views (a switch at the top, remembered like Insights'):
-  - **Fridge**: online status and last seen, then rows for WiFi (network and signal), firmware version and MQTT broker. Tapping a row opens its form: WiFi credential update, OTA firmware update by URL, or the broker move. The fridge reports its network and firmware only when it starts up, so after a server restart they read "Not reported yet" until its next restart. Then **Pause sales** (with an optional note for customers; the header shows a PAUSED label while it's on), **Test mode** (setup steps, sandbox webhook URL and "Delete test orders" folded under "Setup & test orders"), and a **Danger zone** (Reboot, WiFi factory reset with double-confirm).
+  - **Fridge**: online status and last seen, then rows for WiFi (network and signal), firmware version and MQTT broker. Tapping a row opens its form: WiFi credential update, firmware update (upload the file, see [Over-the-air updates](#over-the-air-updates), or give a URL), or the broker move. The fridge reports its network and firmware only when it starts up, so after a server restart they read "Not reported yet" until its next restart. Then **Pause sales** (with an optional note for customers; the header shows a PAUSED label while it's on), **Test mode** (setup steps, sandbox webhook URL and "Delete test orders" folded under "Setup & test orders"), and a **Danger zone** (Reboot, WiFi factory reset with double-confirm).
   - **Store**: **Hours** (time zone; open days as Mon–Sun toggles saved as you tap; closed dates for vacations and holidays, as date ranges, with past ones kept so they stay out of the averages), **Weather location** (by ZIP code or the phone's GPS, pasted "lat, lon" works too), and a **Danger zone** with Clear all orders.
   - **Activity**: a color-coded log, the latest 100 rows of `activity_log`, kept across restarts. Admin actions are in blue, and each row is tagged with its order.
 
@@ -197,6 +209,7 @@ onigiri-fridge-phase1/
 │   │   ├── mqttClient.js        # MQTT connection, HMAC signing, event tracking
 │   │   ├── deviceStore.js       # Registered fridges, test mode, pause
 │   │   ├── availability.js      # Can the fridge take an order, and why not
+│   │   ├── firmwareStore.js     # Uploaded firmware for OTA, private expiring links
 │   │   ├── square.js            # Payment links, order lookup, refunds
 │   │   └── routes/
 │   │       ├── buy.js           # GET /buy/:device_id — item picker + checkout, or "back shortly"
@@ -204,6 +217,7 @@ onigiri-fridge-phase1/
 │   │       ├── webhook.js       # POST /webhooks/square (+ /square-sandbox)
 │   │       ├── thankyou.js      # GET /thank-you — live status page
 │   │       ├── orders.js        # GET /api/orders/:id/status — SSE
+│   │       ├── firmware.js      # GET /firmware/:token.bin — firmware for the fridge's OTA
 │   │       └── admin.js         # Admin panel + /admin/* APIs
 │   ├── package.json
 │   ├── railway.toml             # Railway hosting config

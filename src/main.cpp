@@ -12,6 +12,11 @@
 
 #define FIRMWARE_VERSION "1.1.0"
 
+// Lets the server recognize an uploaded file as this fridge's firmware and
+// read its version (admin panel → Firmware). Printed at boot, which also
+// keeps the linker from dropping it.
+const char FIRMWARE_TAG[] = "onigiri-fridge-firmware/" FIRMWARE_VERSION;
+
 // ── constants (not secrets) ───────────────────────────────────
 const int            MQTT_PORT         = 8883;
 const int            RELOCK_DELAY_MS   = 1500;
@@ -515,6 +520,7 @@ void setup() {
   Serial.begin(115200);
   Serial.println("----------------------------------------");
   Serial.println("  Onigiri Fridge -- booting...");
+  Serial.printf("  %s\n", FIRMWARE_TAG);
   Serial.println("----------------------------------------");
 
   snprintf(TOPIC_CMD,    sizeof(TOPIC_CMD),    "fridge/%s/cmd",    DEVICE_ID);

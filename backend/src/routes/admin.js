@@ -1,5 +1,5 @@
 'use strict';
-const { Router } = require('express');
+const { Router, raw } = require('express');
 const {
   publishOTA, publishLock, publishAdminUnlock, publishReboot, publishWifiUpdate, publishWifiReset,
   isDeviceOnline, getDeviceLastSeen, getDeviceWifiInfo, startBrokerMove, getBrokerStatus,
@@ -17,6 +17,10 @@ const { createRefund, sandboxConfigured, sandboxWebhookUrl } = require('../squar
 const { getDevice, isTestOn, setTestMode, TEST_MODE_MINUTES, getPause, setPaused, PAUSE_NOTE_MAX } = require('../deviceStore');
 const { US_TIMEZONES, getSettings, setSetting, normalizeClosedDates, closures } = require('../settingsStore');
 const { setLocation, getWeatherInsights } = require('../weather');
+const {
+  MAX_BYTES: FIRMWARE_MAX_BYTES, LINK_MINUTES: FIRMWARE_LINK_MINUTES,
+  inspectFirmware, saveFirmware, getCurrentFirmware, firmwarePath, firmwareToken, redactFirmwareUrl,
+} = require('../firmwareStore');
 
 const DEVICE_ID = () => process.env.DEVICE_ID || 'onigiri';
 
@@ -385,6 +389,11 @@ router.get('/', (req, res) => {
     .setting-panel { padding: 0.9rem 0 1.1rem; border-bottom: 1px solid #f0f0ea; }
     .panel-note { margin: 0 0 0.9rem; }
     .panel-note:empty { display: none; }
+    .fw-note { margin: 0 0 0.9rem; }
+    .fw-note code { font-size: 0.9em; background: #f4f4ef; padding: 0.05rem 0.3rem; border-radius: 4px; }
+    .fw-info { margin: 0.2rem 0 0.9rem; }
+    .fw-info .warn { color: #b45309; }
+    #fwChooseBtn { margin-bottom: 0.3rem; }
     details.more { margin-top: 1.1rem; border-top: 1px solid #f0f0ea; padding-top: 0.9rem; }
     details.more summary { cursor: pointer; font-size: 0.85rem; font-weight: 600; color: #555; list-style: none; }
     details.more summary::-webkit-details-marker { display: none; }
@@ -647,10 +656,21 @@ router.get('/', (req, res) => {
             <span class="chev" aria-hidden="true">&#x203A;</span>
           </button>
           <div class="setting-panel" id="otaPanel" hidden>
-            <label class="field-label" for="otaUrl">Update from a firmware file&rsquo;s URL</label>
-            <input type="url" id="otaUrl" placeholder="https://github.com/.../firmware.bin">
+            <p class="status-sub fw-note">Upload the new <code>firmware.bin</code> (it&rsquo;s in <code>.pio/build/esp32dev/</code> after a build). The server keeps it private and gives the fridge a link that works for an hour. Firmware files contain the fridge&rsquo;s secrets, so don&rsquo;t post them anywhere public.</p>
+            <input type="file" id="fwFile" accept=".bin,application/octet-stream" hidden>
+            <button class="secondary" id="fwChooseBtn">Choose firmware file</button>
+            <p class="msg" id="fwMsg"></p>
+            <dl class="kv fw-info" id="fwInfo" hidden>
+              <dt>File</dt> <dd id="fwVersion"></dd>
+              <dt>Link</dt>     <dd id="fwLink"></dd>
+            </dl>
             <button id="otaBtn">Push Update</button>
             <p class="msg" id="otaMsg"></p>
+            <details class="more">
+              <summary>Use a link instead</summary>
+              <label class="field-label" for="otaUrl" style="margin-top:0.75rem">Firmware file&rsquo;s URL</label>
+              <input type="url" id="otaUrl" placeholder="https://.../firmware.bin">
+            </details>
           </div>
 
           <button class="setting-row" aria-expanded="false" aria-controls="brokerPanel">
@@ -1053,6 +1073,7 @@ router.get('/', (req, res) => {
         ? 'Connected to ' + w.ssid + ', signal ' + qual.toLowerCase() + ' (' + w.rssi + ' dBm).'
         : 'The fridge reports its network and firmware when it starts up, so they show after its next restart.';
       document.getElementById('infoFirmware').textContent = w.version ? 'v' + w.version : 'Not reported yet';
+      fridgeVersion = w.version || null;
     }).catch(function() {});
   }
 
@@ -2438,7 +2459,7 @@ router.get('/', (req, res) => {
   var ACTIVITY_RED   = ['refund_failed', 'unlock_failed', 'checkout_failed', 'auth_failed', 'ota_failed', 'offline', 'unlock_timeout',
                         'webhook_mode_mismatch', 'mqtt_update_failed', 'broker_move_failed', 'unlock_while_offline'];
   var ACTIVITY_AMBER = ['late_payment', 'out_of_stock', 'refund_issued', 'started', 'ota_start', 'rebooting', 'wifi_updating', 'wifi_reset',
-                        'test_mode_off'];
+                        'test_mode_off', 'firmware_downloaded_other'];
   var ACTIVITY_GREEN = ['paid', 'complete', 'unlocked', 'online', 'ota_complete'];
 
   function activityColor(r) {
@@ -2493,7 +2514,10 @@ router.get('/', (req, res) => {
       case 'admin_reboot':       text = 'Admin rebooted the fridge'; break;
       case 'admin_wifi_update':  text = 'Admin changed WiFi to &#x201C;' + escapeAttr(d.ssid) + '&#x201D;'; break;
       case 'admin_wifi_reset':   text = 'Admin reset the fridge&#x2019;s WiFi'; break;
-      case 'admin_ota':          text = 'Admin started a firmware update'; break;
+      case 'admin_ota':          text = 'Admin started a firmware update' + (d.version ? ' to v' + escapeAttr(d.version) : ''); break;
+      case 'firmware_uploaded':  text = 'Admin uploaded firmware ' + (d.version ? 'v' + escapeAttr(d.version) : 'of unknown version'); break;
+      case 'firmware_downloaded': text = 'Fridge downloaded the firmware' + (d.version ? ' (v' + escapeAttr(d.version) + ')' : ''); break;
+      case 'firmware_downloaded_other': text = 'Firmware link used by something other than the fridge (' + escapeAttr(d.agent || 'unknown') + ')'; break;
       case 'admin_broker_move':  text = 'Admin started moving to MQTT broker ' + escapeAttr(d.host); break;
       case 'order_deleted':      text = 'Admin deleted the order'; break;
       case 'orders_cleared':     text = 'Admin deleted all orders (' + d.count + ')'; break;
@@ -2587,15 +2611,74 @@ router.get('/', (req, res) => {
   // old firmware link sitting there. Drop what earlier versions stored.
   try { localStorage.removeItem('lastOtaUrl'); } catch (e) {}
 
+  // ── Uploaded firmware file ──
+  var fwFile    = document.getElementById('fwFile');
+  var fwChoose  = document.getElementById('fwChooseBtn');
+  var fwMsg     = document.getElementById('fwMsg');
+  var fwCurrent = null;       // the upload the server holds, or null
+  var fridgeVersion = null;   // what the fridge last reported running
+
+  function hhmm(iso) {
+    var opts = { hour: 'numeric', minute: '2-digit' };
+    if (storeTz) opts.timeZone = storeTz;
+    return new Date(iso).toLocaleTimeString('en-US', opts);
+  }
+
+  function renderFirmware(fw) {
+    fwCurrent = fw || null;
+    document.getElementById('fwInfo').hidden = !fwCurrent;
+    fwChoose.textContent = fwCurrent ? 'Choose a different file' : 'Choose firmware file';
+    if (!fwCurrent) return;
+    var v = fwCurrent.version ? 'v' + fwCurrent.version : 'Version unknown (older than 1.1.0)';
+    var same = fwCurrent.version && fwCurrent.version === fridgeVersion;
+    document.getElementById('fwVersion').innerHTML = escapeAttr(v) + ' &#xB7; ' + (fwCurrent.size / 1048576).toFixed(2) + ' MB' +
+      (same ? '<br><span class="warn">The fridge already runs this version.</span>' : '');
+    document.getElementById('fwLink').textContent = 'Works until ' + hhmm(fwCurrent.expires_at) +
+      (fwCurrent.downloads ? ' \u00B7 downloaded ' + fwCurrent.downloads + (fwCurrent.downloads === 1 ? ' time' : ' times') : '');
+  }
+
+  function refreshFirmware() {
+    api('GET', '/admin/firmware').then(function(d) { renderFirmware(d.firmware); }).catch(function() {});
+  }
+  document.querySelector('[aria-controls="otaPanel"]').addEventListener('click', refreshFirmware);
+
+  fwChoose.addEventListener('click', function() { fwFile.click(); });
+  fwFile.addEventListener('change', function() {
+    var file = fwFile.files && fwFile.files[0];
+    fwFile.value = '';   // so choosing the same file again still uploads it
+    if (!file) return;
+    fwChoose.disabled = true;
+    flashMsg(fwMsg, 'msg', 'Uploading ' + file.name + '\u2026', 0);
+    fetch('/admin/firmware', {
+      method:  'POST',
+      headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/octet-stream' },
+      body:    file,
+    }).then(function(r) {
+      if (r.status === 401) { doLogout(); throw new Error('Wrong password.'); }
+      return r.json().catch(function() { return { error: 'Upload failed (HTTP ' + r.status + ').' }; }).then(function(d) {
+        if (!r.ok) throw new Error(d.error || 'Upload failed.');
+        renderFirmware(d.firmware);
+        flashMsg(fwMsg, 'msg ok', 'Uploaded. Push Update when you\u2019re ready.', 6000);
+      });
+    }).catch(function(e) {
+      flashMsg(fwMsg, 'msg err', e.message, 8000);
+    }).finally(function() {
+      fwChoose.disabled = false;
+    });
+  });
+
   otaBtn.addEventListener('click', function() {
-    var url = otaUrlInput.value.trim();
-    if (!url) { flashMsg(otaMsg, 'msg err', 'Enter a URL.', 4000); return; }
+    // A link typed under "Use a link instead" wins; otherwise the upload.
+    var typed = otaUrlInput.value.trim();
+    var url = typed || (fwCurrent && fwCurrent.url);
+    if (!url) { flashMsg(otaMsg, 'msg err', 'Choose a firmware file first.', 4000); return; }
+    var version = !typed && fwCurrent && fwCurrent.version;
     otaBtn.disabled = true;
     flashMsg(otaMsg, 'msg', '', 0);
     withRestartCheck('/admin/ota', { url: url }).then(function() {
       // Kept on failure so it can be retried; cleared once it's been sent.
       otaUrlInput.value = '';
-      flashMsg(otaMsg, 'msg ok', 'OTA command sent — device will reboot shortly.', 5000);
+      flashMsg(otaMsg, 'msg ok', 'Update sent. The fridge downloads ' + (version ? 'v' + version : 'the firmware') + ' and restarts, which takes a minute or two.', 8000);
     }).catch(function(e) {
       flashMsg(otaMsg, 'msg err', e.message, 5000);
     }).finally(function() {
@@ -3362,14 +3445,58 @@ router.post('/refund/:order_id', requireAdmin, async (req, res) => {
   }
 });
 
+// ── Firmware files ──────────────────────────────────────────────────────────
+// Uploaded here and served to the fridge from a private link that expires
+// (see firmwareStore.js), instead of from a public URL: firmware files hold
+// the fridge's secrets.
+
+function firmwareJson(fw, req) {
+  if (!fw) return null;
+  const base = (process.env.BASE_URL || `https://${req.get('host')}`).replace(/\/+$/, '');
+  return {
+    url: base + firmwarePath(fw.token), size: fw.size, version: fw.version, sha256: fw.sha256,
+    downloads: fw.downloads, uploaded_at: fw.uploaded_at, expires_at: fw.expires_at,
+  };
+}
+
+// GET /admin/firmware → { firmware } (null when nothing is uploaded or the link expired)
+router.get('/firmware', requireAdmin, async (req, res) => {
+  try {
+    res.json({ firmware: firmwareJson(await getCurrentFirmware(), req), max_bytes: FIRMWARE_MAX_BYTES, link_minutes: FIRMWARE_LINK_MINUTES });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// POST /admin/firmware, body: the firmware.bin file (application/octet-stream)
+router.post('/firmware', requireAdmin, raw({ type: 'application/octet-stream', limit: '8mb' }), async (req, res) => {
+  const { version, error } = inspectFirmware(req.body);
+  if (error) return res.status(400).json({ error });
+  try {
+    const fw = await saveFirmware(req.body, version);
+    await logActivity({ device_id: DEVICE_ID(), source: 'admin', event: 'firmware_uploaded', detail: { version, size: fw.size } });
+    res.json({ firmware: firmwareJson(fw, req) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 router.post('/ota', requireAdmin, async (req, res) => {
   const { url } = req.body;
   const device_id = DEVICE_ID();
   if (!url) return res.status(400).json({ error: 'url is required' });
   try {
+    // One of our own firmware links: it must still be the current one.
+    let detail = { url: redactFirmwareUrl(url) };
+    const token = firmwareToken(url);
+    if (token) {
+      const fw = await getCurrentFirmware();
+      if (!fw || fw.token !== token) return res.status(400).json({ error: 'That firmware link has expired. Upload the file again.' });
+      detail = { version: fw.version, uploaded: true };
+    }
     if (await refuseIfOrderInProgress(req, res, device_id)) return;
     publishOTA(device_id, url);
-    await logActivity({ device_id, source: 'admin', event: 'admin_ota', detail: { url } });
+    await logActivity({ device_id, source: 'admin', event: 'admin_ota', detail });
     res.json({ ok: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
