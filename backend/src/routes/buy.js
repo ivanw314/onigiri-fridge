@@ -284,6 +284,7 @@ router.get('/:device_id', async (req, res) => {
       text-transform: uppercase;
       letter-spacing: 0.05em;
       margin-bottom: 0.5rem;
+      overflow-wrap: anywhere;
     }
     .item-list { display: flex; flex-direction: column; gap: 0.5rem; }
     .item-row {
@@ -296,7 +297,10 @@ router.get('/:device_id', async (req, res) => {
       gap: 0.5rem;
     }
     .item-row.soldout { opacity: 0.5; }
-    .item-row-name  { font-weight: 600; font-size: 0.95rem; }
+    /* min-width lets a long one-word name wrap instead of pushing the
+       stepper out of the card on a narrow phone. */
+    .item-row-info  { min-width: 0; }
+    .item-row-name  { font-weight: 600; font-size: 0.95rem; overflow-wrap: anywhere; }
     .item-row-price { font-size: 0.82rem; color: #666; margin-top: 0.1rem; }
     .item-option-badge { font-size: 0.72rem; color: #c00; font-weight: 700; text-transform: uppercase; white-space: nowrap; }
     .item-row-qty { display: flex; align-items: center; gap: 0.5rem; flex-shrink: 0; }
@@ -487,7 +491,8 @@ router.get('/:device_id', async (req, res) => {
     // Square checkout and are now back, free up the pending order right
     // away instead of leaving the customer stuck until the timeout sweep.
     window.addEventListener('pageshow', function() {
-      var pendingOrder = sessionStorage.getItem(PENDING_KEY);
+      var pendingOrder;
+      try { pendingOrder = sessionStorage.getItem(PENDING_KEY); } catch (e) { return; }
       if (!pendingOrder) return;
       sessionStorage.removeItem(PENDING_KEY);
       payBtn.disabled    = false;
@@ -722,7 +727,9 @@ router.get('/:device_id', async (req, res) => {
           // Mark this checkout as in-flight so that if the customer backs
           // out of Square to edit their cart, the pageshow handler above
           // knows which pending order to free up instead of waiting it out.
-          sessionStorage.setItem(PENDING_KEY, data.order_id);
+          // The order exists by now, so storage failing mustn't stop them
+          // paying for it: the timeout sweep frees it instead.
+          try { sessionStorage.setItem(PENDING_KEY, data.order_id); } catch (e) { /* storage unavailable */ }
           window.location.href = data.checkout_url;
         });
       }).catch(function(e) {
