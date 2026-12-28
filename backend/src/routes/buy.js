@@ -18,6 +18,20 @@ function escapeHtml(s) {
     .replace(/"/g, '&quot;');
 }
 
+// A value as a JavaScript literal for an inline <script>. JSON.stringify
+// alone isn't enough: the device id comes straight from the URL, and a
+// "</script>" inside it would end the script early and let the rest run as
+// HTML. Escaping <, > and & (and the two line separators old engines choke
+// on) keeps it one string.
+function scriptJson(value) {
+  return JSON.stringify(value)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
 // Splits items into the buy page's sections: one per category in admin
 // order, then uncategorized items last under "Other". Empty sections are
 // dropped. `name` is null when nothing is categorized, so a store that
@@ -293,7 +307,7 @@ router.get('/:device_id', async (req, res) => {
       var el    = document.querySelector('.unavail');
       var shown = el.getAttribute('data-reason') + '|' + el.getAttribute('data-note');
       function check() {
-        fetch('/buy/' + encodeURIComponent(${JSON.stringify(device_id)}) + '/status', { cache: 'no-store' })
+        fetch('/buy/' + encodeURIComponent(${scriptJson(device_id)}) + '/status', { cache: 'no-store' })
           .then(function(r) { return r.json(); })
           .then(function(s) {
             var now = s.available ? 'available' : s.reason + '|' + (s.note || '');
@@ -308,7 +322,7 @@ router.get('/:device_id', async (req, res) => {
       // they started, as the menu page would, so it doesn't hold things up
       // until the timeout sweep once the fridge is back.
       window.addEventListener('pageshow', function() {
-        var key = 'onigiri_checkout_pending_' + ${JSON.stringify(device_id)};
+        var key = 'onigiri_checkout_pending_' + ${scriptJson(device_id)};
         var pendingOrder;
         try { pendingOrder = sessionStorage.getItem(key); } catch (e) { return; }
         if (!pendingOrder) return;
@@ -316,14 +330,14 @@ router.get('/:device_id', async (req, res) => {
         fetch('/api/checkout/cancel', {
           method:    'POST',
           headers:   { 'Content-Type': 'application/json' },
-          body:      JSON.stringify({ device_id: ${JSON.stringify(device_id)}, order_id: pendingOrder }),
+          body:      JSON.stringify({ device_id: ${scriptJson(device_id)}, order_id: pendingOrder }),
           keepalive: true,
         }).catch(function() { /* best effort: timeout sweep is the fallback */ });
       });
     })();
   </script>` : ''}
   ${!down && items.length ? `<script>
-    var DEVICE_ID    = ${JSON.stringify(device_id)};
+    var DEVICE_ID    = ${scriptJson(device_id)};
     var CART_KEY     = 'onigiri_cart_' + DEVICE_ID;
     var PENDING_KEY  = 'onigiri_checkout_pending_' + DEVICE_ID;   // holds the order id
     var TEST_MODE    = ${test};
