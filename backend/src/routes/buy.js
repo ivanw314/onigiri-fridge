@@ -578,7 +578,9 @@ router.get('/:device_id', async (req, res) => {
     // item's count is kept in step.
     document.addEventListener('click', function(e) {
       var btn = e.target.closest('.qty-btn');
-      if (!btn) return;
+      // Not once checkout has started: the order is being made from the
+      // cart as it was, and the total shown should match it.
+      if (!btn || checkingOut) return;
       var id     = btn.getAttribute('data-id');
       var action = btn.getAttribute('data-action');
       var row    = cart[id];
@@ -606,6 +608,8 @@ router.get('/:device_id', async (req, res) => {
     var card        = document.querySelector('.card');
     var shown       = null;   // { ids, at }
     var menuScroll  = 0;
+    var stepOpenedAt   = 0;     // performance.now() when the step last opened
+    var STEP_SETTLE_MS = 500;   // Pay on the step does nothing for this long
 
     function inCart(id) { return cart[id].qty > 0; }
 
@@ -700,6 +704,7 @@ router.get('/:device_id', async (req, res) => {
         list.appendChild(section);
       });
       shown = { ids: ids, at: Date.now() };
+      stepOpenedAt = performance.now();
       try { sessionStorage.setItem(SUGGEST_KEY, JSON.stringify(shown)); } catch (e) { /* storage unavailable */ }
 
       menuScroll = window.scrollY;
@@ -758,9 +763,23 @@ router.get('/:device_id', async (req, res) => {
       };
     }
 
+    // Leaving the page (a reload, Back, or the availability check reloading
+    // it) cuts a stock check short. Its answer is dropped, so the step isn't
+    // opened, or recorded as seen, on the way out.
+    var stockCheck = 0;   // bumped to drop the answer of the one under way
+    window.addEventListener('pagehide', function() {
+      if (!checkingStock) return;
+      stockCheck++;
+      checkingStock = false;
+    });
+
     payBtn.addEventListener('click', function() {
       if (checkingStock || checkingOut) return;
-      if (!SUGGEST || card.classList.contains('suggesting') || suggestedIds() || !pickSuggestions(null).length) {
+      var onStep = card.classList.contains('suggesting');
+      // The second tap of a double tap on Pay would land on the step's Pay,
+      // in the same place, and skip the step before it could be read.
+      if (onStep && performance.now() - stepOpenedAt < STEP_SETTLE_MS) return;
+      if (!SUGGEST || onStep || suggestedIds() || !pickSuggestions(null).length) {
         checkout();
         return;
       }
@@ -768,7 +787,9 @@ router.get('/:device_id', async (req, res) => {
       // what's there now. Pay waits for the answer, which is quick.
       checkingStock   = true;
       payBtn.disabled = true;
+      var check = ++stockCheck;
       freshStock().then(function(stock) {
+        if (check !== stockCheck) return;
         checkingStock = false;
         recompute();
         // The steppers still work meanwhile: the cart may be empty now.
