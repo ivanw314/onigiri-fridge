@@ -656,7 +656,7 @@ router.get('/', (req, res) => {
             <span class="chev" aria-hidden="true">&#x203A;</span>
           </button>
           <div class="setting-panel" id="otaPanel" hidden>
-            <p class="status-sub fw-note">Upload the new <code>firmware.bin</code> (it&rsquo;s in <code>.pio/build/esp32dev/</code> after a build). The server keeps it private and gives the fridge a link that works for an hour. Firmware files contain the fridge&rsquo;s secrets, so don&rsquo;t post them anywhere public.</p>
+            <p class="status-sub fw-note">Upload <code>firmware.bin</code> from <code>.pio/build/esp32dev/</code>.</p>
             <input type="file" id="fwFile" accept=".bin,application/octet-stream" hidden>
             <button class="secondary" id="fwChooseBtn">Choose firmware file</button>
             <p class="msg" id="fwMsg"></p>
@@ -683,7 +683,9 @@ router.get('/', (req, res) => {
               <dt>In use</dt> <dd id="brokerInUse">&#x2014;</dd>
             </dl>
             <p class="msg" id="brokerMove"></p>
-            <p class="hint" style="margin-top:0.9rem">Moving to another broker: the fridge restarts onto it and keeps it only once the server reaches it there. If anything goes wrong it comes back to this one by itself, within about 5 minutes.</p>
+            <details class="more" id="brokerMore">
+            <summary>Move to another broker</summary>
+            <p class="hint" style="margin-top:0.75rem">If the move fails, the fridge comes back to this broker by itself.</p>
             <label class="field-label" for="brokerHost">New broker</label>
           <input type="text" id="brokerHost" placeholder="Host, e.g. xxxx.emqxsl.com" autocomplete="off" autocapitalize="none" spellcheck="false">
           <input type="number" id="brokerPort" placeholder="Port" value="8883" min="1" max="65535" inputmode="numeric">
@@ -695,6 +697,7 @@ router.get('/', (req, res) => {
           <input type="password" id="brokerFridgePass" placeholder="Password" autocomplete="new-password">
           <button id="brokerBtn">Test logins &amp; move</button>
           <p class="msg" id="brokerMsg"></p>
+            </details>
           </div>
         </div>
       </div>
@@ -716,13 +719,13 @@ router.get('/', (req, res) => {
           <h2>Test mode</h2>
           <span class="test-state" id="testState">Off</span>
         </div>
-        <p class="status-sub" style="margin:0 0 0.75rem">Sends this fridge&rsquo;s checkouts to Square&rsquo;s sandbox, so you can buy with the test card 4111 1111 1111 1111 (any expiry, CVV and ZIP) and nothing is charged. The fridge still unlocks, so anyone who scans the QR code while it&rsquo;s on can do the same. Test orders don&rsquo;t change stock or sales figures. Switches itself off after <span id="testMinutes">30</span> minutes.</p>
+        <p class="status-sub" style="margin:0 0 0.75rem">Pay with test card 4111 1111 1111 1111. Nothing is charged, but the fridge still unlocks, so anyone who scans could use it. Turns itself off after <span id="testMinutes">30</span> minutes.</p>
         <button id="testBtn">Turn on</button>
         <p class="msg" id="testMsg"></p>
         <details class="more" id="testMore">
           <summary>Setup &amp; test orders</summary>
-          <p class="hint" id="testSetup" hidden>Not set up yet: add SQUARE_SANDBOX_ACCESS_TOKEN, SQUARE_SANDBOX_LOCATION_ID and SQUARE_SANDBOX_WEBHOOK_SIGNATURE_KEY in Railway, from the Square Developer Dashboard (Sandbox).</p>
-          <p class="status-sub" style="margin:0 0 0.4rem">Sandbox webhook: in the Square Developer Dashboard, under Sandbox &rarr; Webhooks, subscribe to payment.updated at exactly:</p>
+          <p class="hint" id="testSetup" hidden>Not set up: add the SQUARE_SANDBOX_* variables in Railway.</p>
+          <p class="status-sub" style="margin:0.75rem 0 0.4rem">Sandbox webhook URL (payment.updated):</p>
           <p class="mono" id="testWebhookUrl">&#x2014;</p>
           <button class="secondary" id="clearTestOrdersBtn" style="margin-top:1rem">Delete test orders</button>
           <p class="msg" id="clearTestOrdersMsg"></p>
@@ -1106,11 +1109,11 @@ router.get('/', (req, res) => {
 
   testBtn.addEventListener('click', function() {
     var on = !(lastStatus && lastStatus.test.on);
-    if (on && !confirm('Turn on test mode? Until it switches off, checkouts at this fridge use Square test cards and the fridge unlocks without a real payment.')) return;
+    if (on && !confirm('Turn on test mode? Until it switches off, the fridge unlocks for test-card payments.')) return;
     testBtn.disabled = true;
     flashMsg(testMsg, 'msg', '', 0);
     api('POST', '/admin/test-mode', { on: on }).then(function() {
-      flashMsg(testMsg, 'msg ok', on ? 'Test mode on.' : 'Test mode off.', 4000);
+      flashMsg(testMsg, 'msg', '', 0);
     }).catch(function(e) {
       flashMsg(testMsg, 'msg err', e.message, 6000);
     }).finally(function() {
@@ -2658,7 +2661,7 @@ router.get('/', (req, res) => {
       return r.json().catch(function() { return { error: 'Upload failed (HTTP ' + r.status + ').' }; }).then(function(d) {
         if (!r.ok) throw new Error(d.error || 'Upload failed.');
         renderFirmware(d.firmware);
-        flashMsg(fwMsg, 'msg ok', 'Uploaded. Push Update when you\u2019re ready.', 6000);
+        flashMsg(fwMsg, 'msg', '', 0);
       });
     }).catch(function(e) {
       flashMsg(fwMsg, 'msg err', e.message, 8000);
@@ -2678,7 +2681,7 @@ router.get('/', (req, res) => {
     withRestartCheck('/admin/ota', { url: url }).then(function() {
       // Kept on failure so it can be retried; cleared once it's been sent.
       otaUrlInput.value = '';
-      flashMsg(otaMsg, 'msg ok', 'Update sent. The fridge downloads ' + (version ? 'v' + version : 'the firmware') + ' and restarts, which takes a minute or two.', 8000);
+      flashMsg(otaMsg, 'msg ok', 'Sent' + (version ? ' v' + version : '') + '. The fridge restarts in a minute or two.', 8000);
     }).catch(function(e) {
       flashMsg(otaMsg, 'msg err', e.message, 5000);
     }).finally(function() {

@@ -44,20 +44,44 @@ const deviceWifiInfo  = new Map(); // device_id → { ssid, rssi, ts }
 let primary   = null;
 let secondary = null;
 
-// The broker saved by the last broker move, else the HIVEMQ_* env vars
-// (named for the broker this started on).
+// The broker in the HIVEMQ_* env vars (named for the broker this started
+// on), or null if one is missing. An empty port means 8883.
+function envBrokerConfig() {
+  const v = (name) => (process.env[name] || '').trim();
+  if (!v('HIVEMQ_HOST') || !v('HIVEMQ_USERNAME') || !v('HIVEMQ_PASSWORD')) return null;
+  return {
+    host: v('HIVEMQ_HOST'), port: Number(v('HIVEMQ_PORT')) || 8883,
+    username: v('HIVEMQ_USERNAME'), password: v('HIVEMQ_PASSWORD'), source: 'env',
+  };
+}
+
+// The broker saved by the last broker move, else the env vars.
 async function currentBrokerConfig() {
   const saved = await getPrivateSetting('mqtt_broker');
   if (saved) return { ...saved, source: 'admin' };
+  const env = envBrokerConfig();
+  return env;
+}
 
-  const { HIVEMQ_HOST, HIVEMQ_PORT = '8883', HIVEMQ_USERNAME, HIVEMQ_PASSWORD } = process.env;
-  if (!HIVEMQ_HOST || !HIVEMQ_USERNAME || !HIVEMQ_PASSWORD) {
-    throw new Error('Missing HIVEMQ_HOST, HIVEMQ_USERNAME, or HIVEMQ_PASSWORD env vars');
+// Once a broker move has been saved, the env vars are only the fallback for
+// a database without it. Says so in the log if they no longer match the
+// broker in use, so the fallback doesn't quietly point at a dead broker.
+// Names what differs; never logs a password.
+function checkEnvFallback(cfg) {
+  if (cfg.source !== 'admin') return;
+  const env = envBrokerConfig();
+  const fix = `set them to the broker in use (${cfg.host}, port ${cfg.port}, user ${cfg.username}), or the server can't connect if the saved broker is ever lost`;
+  if (!env) {
+    console.warn(`[MQTT] HIVEMQ_HOST, HIVEMQ_USERNAME or HIVEMQ_PASSWORD isn't set: ${fix}.`);
+    return;
   }
-  return {
-    host: HIVEMQ_HOST, port: Number(HIVEMQ_PORT),
-    username: HIVEMQ_USERNAME, password: HIVEMQ_PASSWORD, source: 'env',
-  };
+  const diffs = [];
+  if (env.host !== cfg.host)                 diffs.push(`HIVEMQ_HOST is ${env.host}`);
+  if (env.port !== Number(cfg.port))         diffs.push(`HIVEMQ_PORT is ${env.port}`);
+  if (env.username !== cfg.username)         diffs.push(`HIVEMQ_USERNAME is ${env.username}`);
+  if (env.password !== cfg.password)         diffs.push('HIVEMQ_PASSWORD is different');
+  if (diffs.length) console.warn(`[MQTT] The HIVEMQ_* env vars don't match the broker in use (${diffs.join(', ')}): ${fix}.`);
+  else console.log('[MQTT] HIVEMQ_* env vars match the broker in use');
 }
 
 // Connects and subscribes to every fridge's events and status. `ready`
@@ -101,6 +125,7 @@ async function connectMQTT() {
   primary = openBroker(cfg);
   await primary.ready;
   console.log(`[MQTT] Connected to ${cfg.host}`);
+  checkEnvFallback(cfg);
   resumeBrokerMove().catch((err) => console.error('[MQTT] Couldn\'t resume the broker move:', err.message));
 }
 
@@ -416,6 +441,7 @@ async function finishMove() {
     const { source: _omit, ...saved } = primary.cfg;
     await setPrivateSetting('mqtt_broker', saved);
     await setPrivateSetting('mqtt_broker_pending', null);
+    checkEnvFallback(primary.cfg);
   } catch (err) {
     console.error('[MQTT] Couldn\'t save the new broker:', err.message);
   }
