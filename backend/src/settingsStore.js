@@ -54,7 +54,12 @@ async function getSettings() {
   const settings = { ...DEFAULTS };
   for (const { key, value } of rows) {
     if (key === 'closed_days') settings.closed_days = value ? value.split(',').map(Number) : [];
-    else if (key === 'closed_dates' || key === 'weather_location' || key === 'suggestions') settings[key] = JSON.parse(value);
+    else if (key === 'closed_dates' || key === 'weather_location') settings[key] = JSON.parse(value);
+    // A broken value (only possible by editing the database) falls back to
+    // the default, so the admin panel can still load and save over it.
+    else if (key === 'suggestions') {
+      try { settings.suggestions = normalizeSuggestions(JSON.parse(value)); } catch { /* keep the default */ }
+    }
     else if (key in DEFAULTS) settings[key] = value;
   }
   return settings;
@@ -160,8 +165,10 @@ function normalizeSuggestions(value) {
   if (typeof together !== 'boolean') throw new Error('suggestions.together must be true or false');
   if (!Array.isArray(categories) || !categories.every(isUuid))
     throw new Error('suggestions.categories must be a list of category ids');
-  if (categories.length > MAX_SUGGEST_CATEGORIES) throw new Error(`At most ${MAX_SUGGEST_CATEGORIES} categories can be suggested`);
-  return { together, categories: [...new Set(categories)] };
+  // Lower case, as Postgres writes them, or an id in capitals would never match.
+  const ids = [...new Set(categories.map((id) => id.toLowerCase()))];
+  if (ids.length > MAX_SUGGEST_CATEGORIES) throw new Error(`At most ${MAX_SUGGEST_CATEGORIES} categories can be suggested`);
+  return { together, categories: ids };
 }
 
 module.exports = {

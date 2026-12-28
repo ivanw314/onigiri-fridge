@@ -47,9 +47,16 @@ function groupIntoSections(items, categories) {
   return nonEmpty;
 }
 
+// Most bought-together partners sent per item. The step shows 3 at most,
+// and every pair would make the page grow with the square of the menu.
+const MAX_PARTNERS = 10;
+// How long the menu waits for suggestions before going without them.
+const SUGGEST_TIMEOUT_MS = 1500;
+
 // What the "Forgot something?" step can suggest, for the page's script to
-// pick from once it knows the cart. null when the admin turned every
-// section off, so Pay goes straight to payment.
+// pick from once it knows the cart. null when there's nothing it could
+// ever suggest (every section off, no pairs, no picked category with items
+// on the menu), so Pay goes straight to payment.
 //   together: item id → { other item id: orders that had both }
 //   sections: one per category picked in the admin panel, in menu order,
 //             { title, items: ids of its items, best sellers first }
@@ -71,6 +78,11 @@ async function suggestionData(items, categories) {
       (together[a] ??= {})[b] = orders;
       (together[b] ??= {})[a] = orders;
     }
+    for (const id of Object.keys(together)) {
+      together[id] = Object.fromEntries(
+        Object.entries(together[id]).sort((x, y) => y[1] - x[1]).slice(0, MAX_PARTNERS)
+      );
+    }
   }
 
   // sort is stable, so items that sold the same keep their menu order.
@@ -81,7 +93,15 @@ async function suggestionData(items, categories) {
       .map((it) => it.id),
   })).filter((s) => s.items.length > 0);
 
+  if (!Object.keys(together).length && !sections.length) return null;
   return { together, sections };
+}
+
+// promise's value, or onTimeout()'s if it takes longer than ms.
+function withTimeout(promise, ms, onTimeout) {
+  let timer;
+  const late = new Promise((resolve) => { timer = setTimeout(() => resolve(onTimeout()), ms); });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
 }
 
 // The "back shortly" page, shown instead of the menu while the fridge can't
@@ -139,12 +159,20 @@ router.get('/:device_id', async (req, res) => {
   const down          = unavailability(device_id);
   const test          = isTestOn(device_id);
   const [items, categories] = !down ? await Promise.all([getActiveItems(), getCategories()]) : [[], []];
-  // Suggestions are extra: if they fail, the menu still works without them.
+  // Suggestions are extra: if they fail or are slow, the menu goes ahead
+  // without them.
   const suggest = items.length
-    ? await suggestionData(items, categories).catch((err) => {
-        console.error('[BUY] Suggestions failed:', err.message);
-        return null;
-      })
+    ? await withTimeout(
+        suggestionData(items, categories).catch((err) => {
+          console.error('[BUY] Suggestions failed:', err.message);
+          return null;
+        }),
+        SUGGEST_TIMEOUT_MS,
+        () => {
+          console.log(`[BUY] Suggestions took over ${SUGGEST_TIMEOUT_MS}ms; menu sent without them`);
+          return null;
+        }
+      )
     : null;
 
   let bodyHtml;
@@ -463,6 +491,8 @@ router.get('/:device_id', async (req, res) => {
     // there when the menu comes back. Not while a checkout is starting: its
     // answer decides then.
     var checkingOut = false;
+    // While Pay is checking stock for the "Forgot something?" step.
+    var checkingStock = false;
     function checkAvailable() {
       if (checkingOut || document.hidden) return;
       fetch('/buy/' + encodeURIComponent(DEVICE_ID) + '/status', { cache: 'no-store' })
@@ -512,6 +542,9 @@ router.get('/:device_id', async (req, res) => {
       return '$' + (cents / 100).toFixed(2);
     }
 
+    // Pay stays off while a stock check or checkout is under way, whatever
+    // the steppers do: a second tap would start a second order, and backing
+    // out of Square cancels only one, leaving the other to hold the fridge.
     function recompute() {
       var total = 0, anyQty = false;
       Object.keys(cart).forEach(function(id) {
@@ -519,6 +552,7 @@ router.get('/:device_id', async (req, res) => {
         if (cart[id].qty > 0) anyQty = true;
       });
       totalEl.textContent = formatCents(total);
+      if (checkingStock || checkingOut) return;
       payBtn.disabled     = !anyQty;
       payBtn.textContent  = 'Pay';
     }
@@ -556,19 +590,30 @@ router.get('/:device_id', async (req, res) => {
     // suggest. The checkout bar stays put, so Pay from there goes ahead.
     var SUGGEST     = ${scriptJson(suggest)};
     var SUGGEST_MAX = 3;   // items per section
-    // The ids the step showed, once it has: saved for the visit, so it isn't
-    // shown again, and so a checkout can say which of them were added.
+    // The ids the step showed and when, once it has: kept for the visit so
+    // it isn't shown again, and so a checkout can say which were added. A
+    // visit ends after VISIT_MS, or when the thank-you page clears it, so a
+    // tab left open or reused later starts afresh.
     var SUGGEST_KEY = 'onigiri_suggested_' + DEVICE_ID;
+    var VISIT_MS    = 30 * 60 * 1000;
     var card        = document.querySelector('.card');
-    var shownIds    = null;
+    var shown       = null;   // { ids, at }
     var menuScroll  = 0;
 
     function inCart(id) { return cart[id].qty > 0; }
 
     function suggestedIds() {
-      if (shownIds) return shownIds;
-      try { return JSON.parse(sessionStorage.getItem(SUGGEST_KEY) || 'null'); } catch (e) { return null; }
+      var s = shown;
+      if (!s) {
+        try { s = JSON.parse(sessionStorage.getItem(SUGGEST_KEY) || 'null'); } catch (e) { s = null; }
+      }
+      return s && Array.isArray(s.ids) && Date.now() - s.at < VISIT_MS ? s.ids : null;
     }
+
+    // Items that had a stepper when the page loaded. A sold-out row has
+    // none to copy, so it isn't suggested even if it's been restocked since.
+    var onSale = {};
+    rows.forEach(function(r) { if (!r.classList.contains('soldout')) onSale[r.getAttribute('data-id')] = true; });
 
     // Stock right now, { item id: units left } for items still on the menu,
     // since this page's figures are from when it loaded. null if the answer
@@ -583,7 +628,9 @@ router.get('/:device_id', async (req, res) => {
     }
 
     // Units of an item the step can offer: what freshStock found (none for
-    // an item no longer on the menu), else the page's own figure.
+    // an item no longer on the menu), else the page's own figure. Fresh
+    // figures only ever rule items out (see onSale), so when the page's own
+    // figures give nothing to suggest, neither would a check.
     function unitsLeft(id, stock) {
       return stock ? (stock[id] || 0) : cart[id].maxQty;
     }
@@ -591,7 +638,7 @@ router.get('/:device_id', async (req, res) => {
     // [{ title, ids }]: up to SUGGEST_MAX in-stock items per section that
     // aren't in the cart yet, each in one section at most.
     function pickSuggestions(stock) {
-      function inStock(id) { return unitsLeft(id, stock) > 0; }
+      function inStock(id) { return onSale[id] && unitsLeft(id, stock) > 0; }
       var sections = [];
       var used = {};
       var menuOrder = rows.map(function(r) { return r.getAttribute('data-id'); });
@@ -627,8 +674,8 @@ router.get('/:device_id', async (req, res) => {
     // its + stops at what's left now (on the menu too).
     function openSuggestions(sections, stock) {
       var list = document.getElementById('suggestList');
+      var ids  = [];
       list.innerHTML = '';
-      shownIds = [];
       sections.forEach(function(s) {
         var section = document.createElement('section');
         var heading = document.createElement('h3');
@@ -639,13 +686,14 @@ router.get('/:device_id', async (req, res) => {
         s.ids.forEach(function(id) {
           items.appendChild(document.querySelector('.menu .item-row[data-id="' + id + '"]').cloneNode(true));
           cart[id].maxQty = unitsLeft(id, stock);
-          shownIds.push(id);
+          ids.push(id);
         });
         section.appendChild(heading);
         section.appendChild(items);
         list.appendChild(section);
       });
-      try { sessionStorage.setItem(SUGGEST_KEY, JSON.stringify(shownIds)); } catch (e) { /* storage unavailable */ }
+      shown = { ids: ids, at: Date.now() };
+      try { sessionStorage.setItem(SUGGEST_KEY, JSON.stringify(shown)); } catch (e) { /* storage unavailable */ }
 
       menuScroll = window.scrollY;
       card.classList.add('suggesting');
@@ -662,7 +710,11 @@ router.get('/:device_id', async (req, res) => {
       card.classList.remove('suggesting');
       window.scrollTo(0, menuScroll);
     });
-    if (SUGGEST) document.getElementById('suggestBack').addEventListener('click', function() { history.back(); });
+    // Not once checkout has started: the customer would be on the menu but
+    // still sent to Square.
+    if (SUGGEST) document.getElementById('suggestBack').addEventListener('click', function() {
+      if (!checkingOut) history.back();
+    });
 
     // Back from Square to the page as it was left, on the step: the customer
     // came back to change something, so show the whole menu. Closed here as
@@ -688,12 +740,20 @@ router.get('/:device_id', async (req, res) => {
     }
 
     payBtn.addEventListener('click', function() {
-      if (!SUGGEST || suggestedIds()) { checkout(); return; }
+      if (checkingStock || checkingOut) return;
+      if (!SUGGEST || card.classList.contains('suggesting') || suggestedIds() || !pickSuggestions(null).length) {
+        checkout();
+        return;
+      }
       // Stock is checked just before the step opens, so it only offers
       // what's there now. Pay waits for the answer, which is quick.
+      checkingStock   = true;
       payBtn.disabled = true;
       freshStock().then(function(stock) {
+        checkingStock = false;
         recompute();
+        // The steppers still work meanwhile: the cart may be empty now.
+        if (!Object.keys(cart).some(inCart)) return;
         var picks = pickSuggestions(stock);
         if (picks.length) openSuggestions(picks, stock);
         else checkout();

@@ -82,6 +82,10 @@ router.get('/', async (req, res) => {
     const ORDER_ID  = ${JSON.stringify(order_id)};
     const ITEM_NAME = ${JSON.stringify(itemLabel)};
     const DEVICE_ID = ${JSON.stringify(order?.device_id ?? null)};
+    // This checkout is over, so the buy page's "Forgot something?" step can
+    // show again for this tab's next purchase, and won't count that
+    // purchase's items as added from this one's suggestions.
+    try { if (DEVICE_ID) sessionStorage.removeItem('onigiri_suggested_' + DEVICE_ID); } catch (e) { /* storage unavailable */ }
     const statusEl  = document.getElementById('status');
     let done = false;
     let currentStatus = 'pending';

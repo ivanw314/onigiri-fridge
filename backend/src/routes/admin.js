@@ -513,7 +513,7 @@ router.get('/', (req, res) => {
       <div class="card">
         <h2>Forgot something?</h2>
         <p class="status-sub" style="margin:-0.5rem 0 1rem">Suggestions shown after a customer taps Pay, up to 3 per section. Items already in the cart or sold out are left out, and so is a category the cart already has something from. Shown once per visit, and only when there&rsquo;s something to suggest. Saved as you tap.</p>
-        <div class="chips" id="suggestChips" role="group" aria-label="Sections to suggest"></div>
+        <div class="chips" id="suggestChips" role="group" aria-label="Sections to suggest"><p class="empty">Loading&#x2026;</p></div>
         <p class="status-sub" id="suggestNote"></p>
         <p class="msg" id="suggestMsg"></p>
       </div>
@@ -913,7 +913,7 @@ router.get('/', (req, res) => {
 
   var TAB_REFRESH = {
     home:     { every: 30000, run: function() { refreshStats(); refreshItems(); refreshLatestOrders(); } },
-    items:    { every: 30000, run: function() { refreshCategories(); refreshItems(); } },
+    items:    { every: 30000, run: function() { refreshCategories(); refreshItems(); refreshSuggest(); } },
     orders:   { every: 30000, run: function() { refreshOrders(); } },
     insights: { every: 60000, run: function() { refreshInsights(); } },
     device:   { every: 10000, run: function() { refreshEvents(); showStoreTime(); refreshBroker(); } },
@@ -2402,6 +2402,7 @@ router.get('/', (req, res) => {
         return input === document.activeElement || (c && input.value !== c.name);
       });
       categories = cats;
+      categoriesLoaded = true;
       if (force || !renaming) {
         el.innerHTML = cats.length ? cats.map(function(c, i) {
           return '<div class="cat-row" data-id="' + c.id + '">' +
@@ -2467,17 +2468,22 @@ router.get('/', (req, res) => {
   // Which sections the buy page's step after Pay shows: "Often bought
   // together", and "Popular …" for any category. A store setting, drawn from
   // the category cache, so a new category shows up here as soon as it's added.
-  var suggestSettings = null;   // { together, categories }, once loaded
-  var savingSuggest   = false;
-  var suggestChips    = document.getElementById('suggestChips');
-  var suggestMsg      = document.getElementById('suggestMsg');
+  // The chips wait for both: drawn before the categories had loaded, they'd
+  // show no category picked, and a tap would save over the real picks.
+  var suggestSettings  = null;    // { together, categories } as shown, once loaded
+  var savedSuggest     = null;    // as the server last confirmed it
+  var savingSuggest    = false;
+  var suggestQueued    = false;   // tapped again while a save was under way
+  var categoriesLoaded = false;
+  var suggestChips     = document.getElementById('suggestChips');
+  var suggestMsg       = document.getElementById('suggestMsg');
 
   function suggestingCategory(c) {
     return suggestSettings.categories.indexOf(c.id) !== -1;
   }
 
   function renderSuggest() {
-    if (!suggestSettings) return;
+    if (!suggestSettings || !categoriesLoaded) return;
     var chips = [{ key: 'together', label: 'Often bought together', on: suggestSettings.together }]
       .concat(categories.map(function(c) {
         return { key: c.id, label: 'Popular ' + c.name, on: suggestingCategory(c) };
@@ -2493,31 +2499,54 @@ router.get('/', (req, res) => {
       : '';
   }
 
+  // The settings as saved, shown unless a change made here is still saving.
+  function showSavedSuggest(saved) {
+    savedSuggest = saved;
+    if (savingSuggest || suggestQueued) return;
+    suggestSettings = saved;
+    renderSuggest();
+  }
+
+  // Picks up a change made on another device when the Items tab refreshes.
+  function refreshSuggest() {
+    api('GET', '/admin/settings').then(function(d) { showSavedSuggest(d.settings.suggestions); }).catch(function() {});
+  }
+
+  // Taps made while a save is under way go in one more save once it's done,
+  // rather than being lost.
+  function saveSuggest() {
+    if (savingSuggest) { suggestQueued = true; return; }
+    savingSuggest = true;
+    suggestQueued = false;
+    api('PATCH', '/admin/settings', { suggestions: suggestSettings }).then(function(d) {
+      savedSuggest = d.settings.suggestions;
+      if (!suggestQueued) suggestSettings = savedSuggest;
+    }).catch(function(err) {
+      suggestSettings = savedSuggest;
+      suggestQueued   = false;
+      flashMsg(suggestMsg, 'msg err', err.message, 5000);
+    }).finally(function() {
+      savingSuggest = false;
+      if (suggestQueued) saveSuggest();
+      else renderSuggest();
+    });
+  }
+
   suggestChips.addEventListener('click', function(e) {
     var chip = e.target.closest('.chip');
-    if (!chip || savingSuggest || !suggestSettings) return;
-    var key  = chip.getAttribute('data-key');
-    var prev = suggestSettings;
+    if (!chip || !suggestSettings || !categoriesLoaded) return;
+    var key = chip.getAttribute('data-key');
     // Deleted categories' ids are dropped on the way.
     var next = {
-      together:   prev.together,
-      categories: prev.categories.filter(function(id) { return findCategory(id); }),
+      together:   suggestSettings.together,
+      categories: suggestSettings.categories.filter(function(id) { return findCategory(id); }),
     };
     if (key === 'together') next.together = !next.together;
     else if (next.categories.indexOf(key) === -1) next.categories.push(key);
     else next.categories = next.categories.filter(function(id) { return id !== key; });
     suggestSettings = next;
-    savingSuggest   = true;
     renderSuggest();
-    api('PATCH', '/admin/settings', { suggestions: next }).then(function(d) {
-      suggestSettings = d.settings.suggestions;
-    }).catch(function(err) {
-      suggestSettings = prev;
-      flashMsg(suggestMsg, 'msg err', err.message, 5000);
-    }).finally(function() {
-      savingSuggest = false;
-      renderSuggest();
-    });
+    saveSuggest();
   });
 
   // ── Device ──────────────────────────────────────────────────────────────────
@@ -2909,7 +2938,7 @@ router.get('/', (req, res) => {
       renderLatestOrders();
       if (!savingDays) { closedDays = d.settings.closed_days; renderOpenDays(); }
       if (!savingDates) { closedDates = d.settings.closed_dates; renderClosedDates(); }
-      if (!savingSuggest) { suggestSettings = d.settings.suggestions; renderSuggest(); }
+      showSavedSuggest(d.settings.suggestions);
       renderWeatherPlace(d.settings.weather_location);
     }).catch(function() {});
   }
