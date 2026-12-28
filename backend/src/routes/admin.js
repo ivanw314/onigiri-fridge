@@ -2474,6 +2474,7 @@ router.get('/', (req, res) => {
   var savedSuggest     = null;    // as the server last confirmed it
   var savingSuggest    = false;
   var suggestQueued    = false;   // tapped again while a save was under way
+  var suggestSaves     = 0;       // saves started, to spot a read from before one
   var categoriesLoaded = false;
   var suggestChips     = document.getElementById('suggestChips');
   var suggestMsg       = document.getElementById('suggestMsg');
@@ -2499,8 +2500,16 @@ router.get('/', (req, res) => {
       : '';
   }
 
+  // Taken as a settings read starts and handed to showSavedSuggest with its
+  // answer, which is used only if no save started meanwhile: a read the
+  // server answered before a save can arrive after it, and would undo a tap.
+  function suggestReadStamp() {
+    return savingSuggest ? -1 : suggestSaves;
+  }
+
   // The settings as saved, shown unless a change made here is still saving.
-  function showSavedSuggest(saved) {
+  function showSavedSuggest(saved, stamp) {
+    if (stamp !== suggestSaves) return;
     savedSuggest = saved;
     if (savingSuggest || suggestQueued) return;
     suggestSettings = saved;
@@ -2509,7 +2518,8 @@ router.get('/', (req, res) => {
 
   // Picks up a change made on another device when the Items tab refreshes.
   function refreshSuggest() {
-    api('GET', '/admin/settings').then(function(d) { showSavedSuggest(d.settings.suggestions); }).catch(function() {});
+    var stamp = suggestReadStamp();
+    api('GET', '/admin/settings').then(function(d) { showSavedSuggest(d.settings.suggestions, stamp); }).catch(function() {});
   }
 
   // Taps made while a save is under way go in one more save once it's done,
@@ -2518,6 +2528,7 @@ router.get('/', (req, res) => {
     if (savingSuggest) { suggestQueued = true; return; }
     savingSuggest = true;
     suggestQueued = false;
+    suggestSaves++;
     api('PATCH', '/admin/settings', { suggestions: suggestSettings }).then(function(d) {
       savedSuggest = d.settings.suggestions;
       if (!suggestQueued) suggestSettings = savedSuggest;
@@ -2923,6 +2934,7 @@ router.get('/', (req, res) => {
   }
 
   function loadSettings() {
+    var suggestStamp = suggestReadStamp();
     api('GET', '/admin/settings').then(function(d) {
       tzSelect.innerHTML = '';
       d.timezones.forEach(function(tz) {
@@ -2938,7 +2950,7 @@ router.get('/', (req, res) => {
       renderLatestOrders();
       if (!savingDays) { closedDays = d.settings.closed_days; renderOpenDays(); }
       if (!savingDates) { closedDates = d.settings.closed_dates; renderClosedDates(); }
-      showSavedSuggest(d.settings.suggestions);
+      showSavedSuggest(d.settings.suggestions, suggestStamp);
       renderWeatherPlace(d.settings.weather_location);
     }).catch(function() {});
   }

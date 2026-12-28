@@ -71,12 +71,16 @@ async function suggestionData(items, categories) {
   const { sold, pairs } = await getSuggestionStats();
   const onMenu = new Set(items.map((it) => it.id));
 
+  // Sold-out partners are left out before each item's list is cut down, so
+  // they can't crowd out ones the step could offer.
+  const inStock = new Set(items.filter((it) => it.stock > 0).map((it) => it.id));
+
   const together = {};
   if (suggestions.together) {
     for (const { a, b, orders } of pairs) {
       if (!onMenu.has(a) || !onMenu.has(b)) continue;
-      (together[a] ??= {})[b] = orders;
-      (together[b] ??= {})[a] = orders;
+      if (inStock.has(b)) (together[a] ??= {})[b] = orders;
+      if (inStock.has(a)) (together[b] ??= {})[a] = orders;
     }
     for (const id of Object.keys(together)) {
       together[id] = Object.fromEntries(
@@ -503,10 +507,13 @@ router.get('/:device_id', async (req, res) => {
     setInterval(checkAvailable, 15000);
     document.addEventListener('visibilitychange', function() { if (!document.hidden) checkAvailable(); });
     // Back from Square (page restored from the browser's cache): the checkout
-    // that was starting is over, so check again.
+    // that was starting is over, so Pay works again and availability is
+    // checked again. Pay is reset here as well as where the pending order
+    // is freed (below), since that needs storage, which a browser can refuse.
     window.addEventListener('pageshow', function(e) {
       if (!e.persisted) return;
       checkingOut = false;
+      recompute();
       checkAvailable();
     });
 
@@ -698,7 +705,10 @@ router.get('/:device_id', async (req, res) => {
       menuScroll = window.scrollY;
       card.classList.add('suggesting');
       // So the phone's back button returns to the menu rather than leaving.
-      history.pushState({ suggest: true }, '');
+      // After a reload on the step, its history entry is still the current
+      // one, so it's reused: a second would take two backs to leave.
+      if (history.state && history.state.suggest) history.replaceState({ suggest: true }, '');
+      else history.pushState({ suggest: true }, '');
       window.scrollTo(0, 0);
       document.getElementById('suggestTitle').focus({ preventScroll: true });
     }
@@ -727,10 +737,19 @@ router.get('/:device_id', async (req, res) => {
       history.back();
     });
 
+    // Back to this page as it was left (from Square, or from the thank-you
+    // page after paying): the thank-you page may have ended the visit since.
+    // If storage can't be read, this page's own record stands.
+    window.addEventListener('pageshow', function(e) {
+      if (!e.persisted) return;
+      try { shown = JSON.parse(sessionStorage.getItem(SUGGEST_KEY) || 'null'); } catch (err) { /* storage unavailable */ }
+    });
+
     // Which suggestions are in the cart now, for the order's history. Only
-    // once the step has been shown this visit.
+    // once the step has been shown this visit, which can't run out while
+    // the customer is still on the step.
     function suggestionReport() {
-      var ids = suggestedIds();
+      var ids = card.classList.contains('suggesting') && shown ? shown.ids : suggestedIds();
       if (!ids) return undefined;
       return {
         added: ids
