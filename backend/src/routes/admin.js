@@ -15,7 +15,7 @@ const {
 } = require('../itemStore');
 const { createRefund, sandboxConfigured, sandboxWebhookUrl } = require('../square');
 const { getDevice, isTestOn, setTestMode, TEST_MODE_MINUTES, getPause, setPaused, PAUSE_NOTE_MAX } = require('../deviceStore');
-const { US_TIMEZONES, getSettings, setSetting, normalizeClosedDates, closures } = require('../settingsStore');
+const { US_TIMEZONES, getSettings, setSetting, normalizeClosedDates, closures, normalizeSuggestions } = require('../settingsStore');
 const { setLocation, getWeatherInsights } = require('../weather');
 const {
   MAX_BYTES: FIRMWARE_MAX_BYTES, LINK_MINUTES: FIRMWARE_LINK_MINUTES,
@@ -508,6 +508,14 @@ router.get('/', (req, res) => {
           <button id="addCategoryBtn">Add category</button>
           <p class="msg" id="addCategoryMsg"></p>
         </div>
+      </div>
+
+      <div class="card">
+        <h2>Forgot something?</h2>
+        <p class="status-sub" style="margin:-0.5rem 0 1rem">Suggestions shown after a customer taps Pay, up to 3 per section. Items already in the cart or sold out are left out, and so is a category the cart already has something from. Shown once per visit, and only when there&rsquo;s something to suggest. Saved as you tap.</p>
+        <div class="chips" id="suggestChips" role="group" aria-label="Sections to suggest"></div>
+        <p class="status-sub" id="suggestNote"></p>
+        <p class="msg" id="suggestMsg"></p>
       </div>
     </section>
 
@@ -2407,6 +2415,7 @@ router.get('/', (req, res) => {
       }
       var newItemCategory = document.getElementById('newItemCategory');
       newItemCategory.innerHTML = categoryOptions(newItemCategory.value);
+      renderSuggest();
       // A deleted category's items still carry its id in the cache, which
       // groupItems already treats as uncategorized, so no refetch is needed.
       renderItems();
@@ -2454,6 +2463,63 @@ router.get('/', (req, res) => {
       .finally(function() { btn.disabled = false; });
   });
 
+  // ── Forgot something? ───────────────────────────────────────────────────────
+  // Which sections the buy page's step after Pay shows: "Often bought
+  // together", and "Popular …" for any category. A store setting, drawn from
+  // the category cache, so a new category shows up here as soon as it's added.
+  var suggestSettings = null;   // { together, categories }, once loaded
+  var savingSuggest   = false;
+  var suggestChips    = document.getElementById('suggestChips');
+  var suggestMsg      = document.getElementById('suggestMsg');
+
+  function suggestingCategory(c) {
+    return suggestSettings.categories.indexOf(c.id) !== -1;
+  }
+
+  function renderSuggest() {
+    if (!suggestSettings) return;
+    var chips = [{ key: 'together', label: 'Often bought together', on: suggestSettings.together }]
+      .concat(categories.map(function(c) {
+        return { key: c.id, label: 'Popular ' + c.name, on: suggestingCategory(c) };
+      }));
+    suggestChips.innerHTML = chips.map(function(c) {
+      return '<button class="chip' + (c.on ? ' active' : '') + '" data-key="' + escapeAttr(c.key) + '" aria-pressed="' + c.on + '">' +
+        escapeAttr(c.label) + '</button>';
+    }).join('');
+    var anyOn = suggestSettings.together || categories.some(suggestingCategory);
+    document.getElementById('suggestNote').textContent =
+      !anyOn ? 'All off: Pay goes straight to payment.'
+      : !categories.length ? 'Add categories such as Drinks or Desserts above to suggest their best sellers too.'
+      : '';
+  }
+
+  suggestChips.addEventListener('click', function(e) {
+    var chip = e.target.closest('.chip');
+    if (!chip || savingSuggest || !suggestSettings) return;
+    var key  = chip.getAttribute('data-key');
+    var prev = suggestSettings;
+    // Deleted categories' ids are dropped on the way.
+    var next = {
+      together:   prev.together,
+      categories: prev.categories.filter(function(id) { return findCategory(id); }),
+    };
+    if (key === 'together') next.together = !next.together;
+    else if (next.categories.indexOf(key) === -1) next.categories.push(key);
+    else next.categories = next.categories.filter(function(id) { return id !== key; });
+    suggestSettings = next;
+    savingSuggest   = true;
+    renderSuggest();
+    api('PATCH', '/admin/settings', { suggestions: next }).then(function(d) {
+      suggestSettings = d.settings.suggestions;
+    }).catch(function(err) {
+      suggestSettings = prev;
+      flashMsg(suggestMsg, 'msg err', err.message, 5000);
+    }).finally(function() {
+      savingSuggest = false;
+      renderSuggest();
+    });
+  });
+
   // ── Device ──────────────────────────────────────────────────────────────────
 
   // Wording and colour for activity log rows, shared by this tab's list and
@@ -2477,7 +2543,17 @@ router.get('/', (req, res) => {
     var d = r.detail || {};
     var text;
     switch (r.event) {
-      case 'checkout_started':   text = d.sandbox ? 'Test checkout started &#x2014; sent to Square&#x2019;s sandbox' : 'Checkout started &#x2014; sent to Square'; break;
+      case 'checkout_started':
+        text = d.sandbox ? 'Test checkout started &#x2014; sent to Square&#x2019;s sandbox' : 'Checkout started &#x2014; sent to Square';
+        // Saw the buy page's "Forgot something?" step before paying.
+        if (d.suggested) {
+          text += d.suggested.length
+            ? '. Added ' + d.suggested.map(function(l) {
+                return escapeAttr(l.item_name) + (l.quantity > 1 ? ' &#xd7;' + l.quantity : '');
+              }).join(', ') + ' from &ldquo;Forgot something?&rdquo;'
+            : '. Added nothing from &ldquo;Forgot something?&rdquo;';
+        }
+        break;
       case 'checkout_cancelled': text = d.test_mode_ended ? 'Test mode ended &#x2014; open test checkout cancelled' : 'Customer went back to edit their cart &#x2014; checkout cancelled'; break;
       case 'checkout_expired':   text = 'Checkout expired unpaid &#x2014; fridge was never unlocked'; break;
       case 'checkout_failed':    text = 'Couldn&#x2019;t create the Square checkout: ' + escapeAttr(d.error); break;
@@ -2833,6 +2909,7 @@ router.get('/', (req, res) => {
       renderLatestOrders();
       if (!savingDays) { closedDays = d.settings.closed_days; renderOpenDays(); }
       if (!savingDates) { closedDates = d.settings.closed_dates; renderClosedDates(); }
+      if (!savingSuggest) { suggestSettings = d.settings.suggestions; renderSuggest(); }
       renderWeatherPlace(d.settings.weather_location);
     }).catch(function() {});
   }
@@ -3154,11 +3231,13 @@ router.get('/settings', requireAdmin, async (req, res) => {
 });
 
 // closed_dates is the whole list of closed date ranges, [{ from, to }],
-// replacing the saved one.
+// replacing the saved one. suggestions is the "Forgot something?" step's
+// { together, categories }, also replaced whole.
 router.patch('/settings', requireAdmin, async (req, res) => {
   const { timezone, closed_days } = req.body || {};
   let closedDates = req.body && req.body.closed_dates;
-  if (timezone === undefined && closed_days === undefined && closedDates === undefined)
+  let suggestions = req.body && req.body.suggestions;
+  if (timezone === undefined && closed_days === undefined && closedDates === undefined && suggestions === undefined)
     return res.status(400).json({ error: 'No valid fields to update' });
   if (timezone !== undefined && !US_TIMEZONES.some((tz) => tz.id === timezone)) return res.status(400).json({ error: 'Unsupported time zone' });
   if (closed_days !== undefined) {
@@ -3169,10 +3248,14 @@ router.patch('/settings', requireAdmin, async (req, res) => {
   if (closedDates !== undefined) {
     try { closedDates = normalizeClosedDates(closedDates); } catch (err) { return res.status(400).json({ error: err.message }); }
   }
+  if (suggestions !== undefined) {
+    try { suggestions = normalizeSuggestions(suggestions); } catch (err) { return res.status(400).json({ error: err.message }); }
+  }
   try {
     if (timezone !== undefined) await setSetting('timezone', timezone);
     if (closed_days !== undefined) await setSetting('closed_days', [...new Set(closed_days)].sort().join(','));
     if (closedDates !== undefined) await setSetting('closed_dates', JSON.stringify(closedDates));
+    if (suggestions !== undefined) await setSetting('suggestions', JSON.stringify(suggestions));
     res.json({ settings: await getSettings() });
   } catch (err) {
     res.status(500).json({ error: err.message });

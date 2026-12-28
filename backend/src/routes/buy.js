@@ -4,6 +4,8 @@ const { unavailability, unavailableMessage } = require('../availability');
 const { isDeviceOnline } = require('../mqttClient');
 const { getActiveItems, getCategories } = require('../itemStore');
 const { isTestOn } = require('../deviceStore');
+const { getSettings } = require('../settingsStore');
+const { getSuggestionStats } = require('../orderStore');
 
 const router = Router();
 
@@ -45,6 +47,43 @@ function groupIntoSections(items, categories) {
   return nonEmpty;
 }
 
+// What the "Forgot something?" step can suggest, for the page's script to
+// pick from once it knows the cart. null when the admin turned every
+// section off, so Pay goes straight to payment.
+//   together: item id → { other item id: orders that had both }
+//   sections: one per category picked in the admin panel, in menu order,
+//             { title, items: ids of its items, best sellers first }
+// Only items on the menu are included; the script leaves out sold-out
+// ones and anything already in the cart.
+async function suggestionData(items, categories) {
+  const { suggestions } = await getSettings();
+  const picked = categories.filter((c) => suggestions.categories.includes(c.id));
+  if (!suggestions.together && !picked.length) return null;
+
+  // Every fridge's sales: the catalog is shared, so they're all this menu's.
+  const { sold, pairs } = await getSuggestionStats();
+  const onMenu = new Set(items.map((it) => it.id));
+
+  const together = {};
+  if (suggestions.together) {
+    for (const { a, b, orders } of pairs) {
+      if (!onMenu.has(a) || !onMenu.has(b)) continue;
+      (together[a] ??= {})[b] = orders;
+      (together[b] ??= {})[a] = orders;
+    }
+  }
+
+  // sort is stable, so items that sold the same keep their menu order.
+  const sections = picked.map((c) => ({
+    title: `Popular ${c.name}`,
+    items: items.filter((it) => it.category_id === c.id)
+      .sort((x, y) => (sold[y.id] || 0) - (sold[x.id] || 0))
+      .map((it) => it.id),
+  })).filter((s) => s.items.length > 0);
+
+  return { together, sections };
+}
+
 // The "back shortly" page, shown instead of the menu while the fridge can't
 // take an order (see availability.js). Its script checks /status every 10s
 // and reloads once that changes, so a customer can just wait on it.
@@ -83,6 +122,13 @@ router.get('/:device_id', async (req, res) => {
   const down          = unavailability(device_id);
   const test          = isTestOn(device_id);
   const [items, categories] = !down ? await Promise.all([getActiveItems(), getCategories()]) : [[], []];
+  // Suggestions are extra: if they fail, the menu still works without them.
+  const suggest = items.length
+    ? await suggestionData(items, categories).catch((err) => {
+        console.error('[BUY] Suggestions failed:', err.message);
+        return null;
+      })
+    : null;
 
   let bodyHtml;
   if (down) {
@@ -124,6 +170,12 @@ router.get('/:device_id', async (req, res) => {
       ${navHtml}
       <div class="menu">${sectionsHtml}</div>
       <p class="hint">Tap + to add items — fridge unlocks instantly</p>
+      ${suggest ? `<div class="suggest" id="suggest">
+        <button class="back-link" id="suggestBack">‹ Back to menu</button>
+        <h2 class="suggest-title" id="suggestTitle" tabindex="-1">Forgot something?</h2>
+        <p class="suggest-sub">Tap + to add, or go ahead and pay.</p>
+        <div class="suggest-list" id="suggestList"></div>
+      </div>` : ''}
       <div class="checkout-bar">
         <div class="checkout-row">
           <div class="cart-total">
@@ -192,7 +244,21 @@ router.get('/:device_id', async (req, res) => {
       text-decoration: none;
       white-space: nowrap;
     }
-    .menu { display: flex; flex-direction: column; gap: 1.25rem; margin: 1.25rem 0; text-align: left; }
+    .menu, .suggest-list { display: flex; flex-direction: column; gap: 1.25rem; margin: 1.25rem 0; text-align: left; }
+    /* "Forgot something?": after Pay, the card swaps the menu for a few
+       suggestions. The checkout bar stays, so Pay from here goes ahead. */
+    .suggest { display: none; text-align: left; margin-top: 1rem; }
+    .card.suggesting .suggest { display: block; }
+    .card.suggesting .section-nav,
+    .card.suggesting .menu,
+    .card.suggesting .menu + .hint { display: none; }
+    .back-link {
+      background: none; border: none; padding: 0.25rem 0; margin-bottom: 0.75rem;
+      color: #555; font: inherit; font-size: 0.9rem; font-weight: 600; cursor: pointer;
+    }
+    .suggest-title { font-size: 1.15rem; font-weight: 700; outline: none; }
+    .suggest-sub { font-size: 0.85rem; color: #777; margin-top: 0.25rem; }
+    .suggest-list { margin-bottom: 1rem; }
     .menu-section { scroll-margin-top: 4rem; }
     .section-heading {
       font-size: 0.78rem;
@@ -444,25 +510,140 @@ router.get('/:device_id', async (req, res) => {
       });
     });
 
-    document.querySelectorAll('.qty-btn').forEach(function(btn) {
-      btn.addEventListener('click', function() {
-        var id     = btn.getAttribute('data-id');
-        var action = btn.getAttribute('data-action');
-        var row    = cart[id];
-        if (!row) return;
-        var next = row.qty + (action === 'up' ? 1 : -1);
-        row.qty = Math.max(0, Math.min(row.maxQty, next));
-        document.querySelector('[data-qty-for="' + id + '"]').textContent = row.qty;
-        recompute();
-        saveCart();
-      });
+    // Listened for on the page rather than on each button, so the copies of
+    // item rows on the "Forgot something?" step work too. Every copy of an
+    // item's count is kept in step.
+    document.addEventListener('click', function(e) {
+      var btn = e.target.closest('.qty-btn');
+      if (!btn) return;
+      var id     = btn.getAttribute('data-id');
+      var action = btn.getAttribute('data-action');
+      var row    = cart[id];
+      if (!row) return;
+      var next = row.qty + (action === 'up' ? 1 : -1);
+      row.qty = Math.max(0, Math.min(row.maxQty, next));
+      document.querySelectorAll('[data-qty-for="' + id + '"]').forEach(function(el) { el.textContent = row.qty; });
+      recompute();
+      saveCart();
     });
+
+    // ── "Forgot something?" ──────────────────────────────────────────────────
+    // After Pay, a few suggestions before going to Square: items often bought
+    // with what's in the cart, then the best sellers of the categories the
+    // admin picked. Shown once per visit, and skipped when there's nothing to
+    // suggest. The checkout bar stays put, so Pay from there goes ahead.
+    var SUGGEST     = ${scriptJson(suggest)};
+    var SUGGEST_MAX = 3;   // items per section
+    // The ids the step showed, once it has: saved for the visit, so it isn't
+    // shown again, and so a checkout can say which of them were added.
+    var SUGGEST_KEY = 'onigiri_suggested_' + DEVICE_ID;
+    var card        = document.querySelector('.card');
+    var shownIds    = null;
+    var menuScroll  = 0;
+
+    function inCart(id)  { return cart[id].qty > 0; }
+    function inStock(id) { return cart[id].maxQty > 0; }
+
+    function suggestedIds() {
+      if (shownIds) return shownIds;
+      try { return JSON.parse(sessionStorage.getItem(SUGGEST_KEY) || 'null'); } catch (e) { return null; }
+    }
+
+    // [{ title, ids }]: up to SUGGEST_MAX in-stock items per section that
+    // aren't in the cart yet, each in one section at most.
+    function pickSuggestions() {
+      var sections = [];
+      var used = {};
+      var menuOrder = rows.map(function(r) { return r.getAttribute('data-id'); });
+
+      // Scored by how many orders had them with any item in the cart. sort
+      // is stable, so ties keep menu order.
+      var score = {};
+      menuOrder.filter(inCart).forEach(function(id) {
+        var others = SUGGEST.together[id] || {};
+        Object.keys(others).forEach(function(o) { score[o] = (score[o] || 0) + others[o]; });
+      });
+      var together = menuOrder
+        .filter(function(id) { return score[id] && !inCart(id) && inStock(id); })
+        .sort(function(a, b) { return score[b] - score[a]; })
+        .slice(0, SUGGEST_MAX);
+      if (together.length) sections.push({ title: 'Often bought together', ids: together });
+      together.forEach(function(id) { used[id] = true; });
+
+      SUGGEST.sections.forEach(function(s) {
+        // Something from this category is in the cart already, so it
+        // wasn't forgotten.
+        if (s.items.some(inCart)) return;
+        var ids = s.items
+          .filter(function(id) { return !used[id] && inStock(id); })
+          .slice(0, SUGGEST_MAX);
+        ids.forEach(function(id) { used[id] = true; });
+        if (ids.length) sections.push({ title: s.title, ids: ids });
+      });
+      return sections;
+    }
+
+    // Each suggestion is a copy of its row on the menu, stepper and all.
+    function openSuggestions(sections) {
+      var list = document.getElementById('suggestList');
+      list.innerHTML = '';
+      shownIds = [];
+      sections.forEach(function(s) {
+        var section = document.createElement('section');
+        var heading = document.createElement('h3');
+        heading.className   = 'section-heading';
+        heading.textContent = s.title;
+        var items = document.createElement('div');
+        items.className = 'item-list';
+        s.ids.forEach(function(id) {
+          items.appendChild(document.querySelector('.menu .item-row[data-id="' + id + '"]').cloneNode(true));
+          shownIds.push(id);
+        });
+        section.appendChild(heading);
+        section.appendChild(items);
+        list.appendChild(section);
+      });
+      try { sessionStorage.setItem(SUGGEST_KEY, JSON.stringify(shownIds)); } catch (e) { /* storage unavailable */ }
+
+      menuScroll = window.scrollY;
+      card.classList.add('suggesting');
+      // So the phone's back button returns to the menu rather than leaving.
+      history.pushState({ suggest: true }, '');
+      window.scrollTo(0, 0);
+      document.getElementById('suggestTitle').focus({ preventScroll: true });
+    }
+
+    // Back to menu goes through history too, so it and the phone's back
+    // button leave the same history behind.
+    window.addEventListener('popstate', function(e) {
+      if ((e.state && e.state.suggest) || !card.classList.contains('suggesting')) return;
+      card.classList.remove('suggesting');
+      window.scrollTo(0, menuScroll);
+    });
+    if (SUGGEST) document.getElementById('suggestBack').addEventListener('click', function() { history.back(); });
+
+    // Which suggestions are in the cart now, for the order's history. Only
+    // once the step has been shown this visit.
+    function suggestionReport() {
+      var ids = suggestedIds();
+      if (!ids) return undefined;
+      return {
+        added: ids
+          .filter(function(id) { return cart[id] && inCart(id); })
+          .map(function(id) { return { item_id: id, quantity: cart[id].qty }; }),
+      };
+    }
 
     payBtn.addEventListener('click', function() {
       var cartItems = Object.keys(cart)
         .filter(function(id) { return cart[id].qty > 0; })
         .map(function(id) { return { item_id: id, quantity: cart[id].qty }; });
       if (!cartItems.length) return;
+
+      if (SUGGEST && !suggestedIds()) {
+        var picks = pickSuggestions();
+        if (picks.length) { openSuggestions(picks); return; }
+      }
 
       checkingOut         = true;
       payBtn.disabled     = true;
@@ -472,7 +653,7 @@ router.get('/:device_id', async (req, res) => {
       fetch('/api/checkout', {
         method:  'POST',
         headers: { 'Content-Type': 'application/json' },
-        body:    JSON.stringify({ device_id: DEVICE_ID, test: TEST_MODE, items: cartItems }),
+        body:    JSON.stringify({ device_id: DEVICE_ID, test: TEST_MODE, items: cartItems, suggestions: suggestionReport() }),
       }).then(function(res) {
         return res.json().then(function(data) {
           // Test mode turned on or off since this page loaded. The cart is

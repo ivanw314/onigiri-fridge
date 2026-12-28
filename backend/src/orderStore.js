@@ -389,6 +389,47 @@ function firstSaleDay(n) {
            FROM orders fo WHERE fo.status = 'complete' AND ${salesScope('fo', n)})`;
 }
 
+// What the buy page's "Forgot something?" step goes on. Popularity follows
+// the last month, so it keeps up with a changing menu; pairs look back
+// further, since an order with two particular items is much rarer. A pair
+// has to come up in a few orders before it's suggested, so one odd order
+// doesn't drive it.
+const POPULAR_DAYS    = 30;
+const PAIR_DAYS       = 90;
+const MIN_PAIR_ORDERS = 2;
+
+// sold: item id → units sold in the last POPULAR_DAYS.
+// pairs: [{ a, b, orders }], item ids with a < b, and how many orders in
+// the last PAIR_DAYS had both.
+async function getSuggestionStats(device_id = null) {
+  const [soldQ, pairQ] = await Promise.all([
+    pool.query(
+      `SELECT oi.item_id, SUM(oi.quantity) AS sold
+       FROM orders o JOIN order_items oi ON oi.order_id = o.id
+       WHERE o.status = 'complete' AND ${salesScope('o', 2)}
+         AND oi.item_id IS NOT NULL
+         AND o.created_at >= NOW() - INTERVAL '1 day' * $1::int
+       GROUP BY oi.item_id`,
+      [POPULAR_DAYS, device_id]
+    ),
+    pool.query(
+      `SELECT a.item_id AS a, b.item_id AS b, COUNT(DISTINCT o.id) AS orders
+       FROM orders o
+       JOIN order_items a ON a.order_id = o.id
+       JOIN order_items b ON b.order_id = o.id AND a.item_id < b.item_id
+       WHERE o.status = 'complete' AND ${salesScope('o', 3)}
+         AND o.created_at >= NOW() - INTERVAL '1 day' * $1::int
+       GROUP BY 1, 2
+       HAVING COUNT(DISTINCT o.id) >= $2::int`,
+      [PAIR_DAYS, MIN_PAIR_ORDERS, device_id]
+    ),
+  ]);
+  return {
+    sold:  Object.fromEntries(soldQ.rows.map((r) => [r.item_id, Number(r.sold)])),
+    pairs: pairQ.rows.map((r) => ({ a: r.a, b: r.b, orders: Number(r.orders) })),
+  };
+}
+
 // "Today" starts at midnight in the store's time zone, not the database
 // server's (UTC by default, which rolled the day over at 5 PM Pacific).
 // AT TIME ZONE handles daylight saving.
@@ -792,6 +833,7 @@ module.exports = {
   getRecentOrders,
   getOrderStats,
   getInsights,
+  getSuggestionStats,
   salesScope,
   firstSaleDay,
   deleteOrder,
