@@ -60,6 +60,7 @@ async function currentBrokerConfig() {
   const saved = await getPrivateSetting('mqtt_broker');
   if (saved) return { ...saved, source: 'admin' };
   const env = envBrokerConfig();
+  if (!env) throw new Error('Missing HIVEMQ_HOST, HIVEMQ_USERNAME, or HIVEMQ_PASSWORD env vars');
   return env;
 }
 
