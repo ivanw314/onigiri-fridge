@@ -111,6 +111,23 @@ router.get('/:device_id/status', (req, res) => {
   res.json(down ? { available: false, reason: down.reason, note: down.note ?? null, connected } : { available: true, connected });
 });
 
+// GET /buy/:device_id/stock
+// { stock: { item id: units left } } for every item on the menu, capped at
+// 10 like the page's steppers. The "Forgot something?" step checks it just
+// before it opens, so it never suggests something that sold out or came off
+// the menu after the page loaded. The catalog is shared, so every fridge
+// gets the same answer.
+router.get('/:device_id/stock', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  try {
+    const items = await getActiveItems();
+    res.json({ stock: Object.fromEntries(items.map((it) => [it.id, Math.max(0, Math.min(10, it.stock))])) });
+  } catch (err) {
+    console.error('[BUY] Stock check failed:', err.message);
+    res.status(500).json({ error: 'Could not check stock' });
+  }
+});
+
 // GET /buy/:device_id
 // Customer scans QR code → lands here.
 // If the fridge can take an order: show the cart — each item gets its own
@@ -541,17 +558,35 @@ router.get('/:device_id', async (req, res) => {
     var shownIds    = null;
     var menuScroll  = 0;
 
-    function inCart(id)  { return cart[id].qty > 0; }
-    function inStock(id) { return cart[id].maxQty > 0; }
+    function inCart(id) { return cart[id].qty > 0; }
 
     function suggestedIds() {
       if (shownIds) return shownIds;
       try { return JSON.parse(sessionStorage.getItem(SUGGEST_KEY) || 'null'); } catch (e) { return null; }
     }
 
+    // Stock right now, { item id: units left } for items still on the menu,
+    // since this page's figures are from when it loaded. null if the answer
+    // doesn't come within a couple of seconds; the page's figures do then.
+    function freshStock() {
+      var stock = fetch('/buy/' + encodeURIComponent(DEVICE_ID) + '/stock', { cache: 'no-store' })
+        .then(function(r) { return r.ok ? r.json() : null; })
+        .then(function(d) { return (d && d.stock) || null; })
+        .catch(function() { return null; });
+      var giveUp = new Promise(function(resolve) { setTimeout(function() { resolve(null); }, 2500); });
+      return Promise.race([stock, giveUp]);
+    }
+
+    // Units of an item the step can offer: what freshStock found (none for
+    // an item no longer on the menu), else the page's own figure.
+    function unitsLeft(id, stock) {
+      return stock ? (stock[id] || 0) : cart[id].maxQty;
+    }
+
     // [{ title, ids }]: up to SUGGEST_MAX in-stock items per section that
     // aren't in the cart yet, each in one section at most.
-    function pickSuggestions() {
+    function pickSuggestions(stock) {
+      function inStock(id) { return unitsLeft(id, stock) > 0; }
       var sections = [];
       var used = {};
       var menuOrder = rows.map(function(r) { return r.getAttribute('data-id'); });
@@ -583,8 +618,9 @@ router.get('/:device_id', async (req, res) => {
       return sections;
     }
 
-    // Each suggestion is a copy of its row on the menu, stepper and all.
-    function openSuggestions(sections) {
+    // Each suggestion is a copy of its row on the menu, stepper and all, and
+    // its + stops at what's left now (on the menu too).
+    function openSuggestions(sections, stock) {
       var list = document.getElementById('suggestList');
       list.innerHTML = '';
       shownIds = [];
@@ -597,6 +633,7 @@ router.get('/:device_id', async (req, res) => {
         items.className = 'item-list';
         s.ids.forEach(function(id) {
           items.appendChild(document.querySelector('.menu .item-row[data-id="' + id + '"]').cloneNode(true));
+          cart[id].maxQty = unitsLeft(id, stock);
           shownIds.push(id);
         });
         section.appendChild(heading);
@@ -622,6 +659,17 @@ router.get('/:device_id', async (req, res) => {
     });
     if (SUGGEST) document.getElementById('suggestBack').addEventListener('click', function() { history.back(); });
 
+    // Back from Square to the page as it was left, on the step: the customer
+    // came back to change something, so show the whole menu. Closed here as
+    // well as through history, in case a browser ignores going back while
+    // it's still restoring the page.
+    window.addEventListener('pageshow', function(e) {
+      if (!e.persisted || !card.classList.contains('suggesting')) return;
+      card.classList.remove('suggesting');
+      window.scrollTo(0, menuScroll);
+      history.back();
+    });
+
     // Which suggestions are in the cart now, for the order's history. Only
     // once the step has been shown this visit.
     function suggestionReport() {
@@ -635,15 +683,23 @@ router.get('/:device_id', async (req, res) => {
     }
 
     payBtn.addEventListener('click', function() {
+      if (!SUGGEST || suggestedIds()) { checkout(); return; }
+      // Stock is checked just before the step opens, so it only offers
+      // what's there now. Pay waits for the answer, which is quick.
+      payBtn.disabled = true;
+      freshStock().then(function(stock) {
+        recompute();
+        var picks = pickSuggestions(stock);
+        if (picks.length) openSuggestions(picks, stock);
+        else checkout();
+      });
+    });
+
+    function checkout() {
       var cartItems = Object.keys(cart)
         .filter(function(id) { return cart[id].qty > 0; })
         .map(function(id) { return { item_id: id, quantity: cart[id].qty }; });
       if (!cartItems.length) return;
-
-      if (SUGGEST && !suggestedIds()) {
-        var picks = pickSuggestions();
-        if (picks.length) { openSuggestions(picks); return; }
-      }
 
       checkingOut         = true;
       payBtn.disabled     = true;
@@ -674,7 +730,7 @@ router.get('/:device_id', async (req, res) => {
         errMsg.textContent = e.message;
         recompute();
       });
-    });
+    }
 
     recompute();
   </script>` : ''}
