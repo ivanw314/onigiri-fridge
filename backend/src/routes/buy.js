@@ -3,9 +3,10 @@ const { Router } = require('express');
 const { unavailability, unavailableMessage } = require('../availability');
 const { isDeviceOnline } = require('../mqttClient');
 const { getActiveItems, getCategories } = require('../itemStore');
-const { isTestOn } = require('../deviceStore');
+const { isTestOn, getDevice } = require('../deviceStore');
 const { getSettings } = require('../settingsStore');
 const { getSuggestionStats } = require('../orderStore');
+const { recordStepShown } = require('../suggestionLog');
 
 const router = Router();
 
@@ -150,6 +151,18 @@ router.get('/:device_id/stock', async (req, res) => {
     console.error('[BUY] Stock check failed:', err.message);
     res.status(500).json({ error: 'Could not check stock' });
   }
+});
+
+// POST /buy/:device_id/suggestions-shown
+// { visit, shown: [{ item_id, together }] }: the "Forgot something?" step
+// just opened, listing these items, for Insights (see suggestionLog.js). A
+// test-mode visit is marked as one, like a test order.
+router.post('/:device_id/suggestions-shown', async (req, res) => {
+  const { device_id } = req.params;
+  const { visit, shown } = req.body || {};
+  if (!getDevice(device_id)) return res.status(404).end();
+  const ok = await recordStepShown({ visit_id: visit, device_id, sandbox: isTestOn(device_id), shown });
+  res.status(ok ? 204 : 400).end();
 });
 
 // GET /buy/:device_id
@@ -662,13 +675,15 @@ router.get('/:device_id', async (req, res) => {
     // This visit's record of the step: ids, the items it has shown; had,
     // what was in the cart each time it opened; at, when it last opened.
     // Neither is offered again (an item taken out of the cart was taken out
-    // on purpose), and ids also lets a checkout say which were added. A
-    // visit ends after VISIT_MS, or when the thank-you page clears it, so a
-    // tab left open or reused later starts afresh.
+    // on purpose), and ids also lets a checkout say which were added.
+    // together: which of ids were under "Customers also bought"; visit: a
+    // random id that ties the step's report of the visit to its checkout,
+    // for Insights. A visit ends after VISIT_MS, or when the thank-you page
+    // clears it, so a tab left open or reused later starts afresh.
     var SUGGEST_KEY = 'onigiri_suggested_' + DEVICE_ID;
     var VISIT_MS    = 30 * 60 * 1000;
     var card        = document.querySelector('.card');
-    var shown       = null;   // { ids, had, at }
+    var shown       = null;   // { ids, had, at, together, visit }
     var menuScroll  = 0;
     var cartLine       = document.getElementById('suggestCart');
     var stepOpenedAt   = 0;     // performance.now() when the step last opened
@@ -699,14 +714,17 @@ router.get('/:device_id', async (req, res) => {
       return s && Array.isArray(s.ids) && Date.now() - s.at < VISIT_MS ? s : null;
     }
 
-    function suggestedIds() {
-      var s = visitRecord();
-      return s ? s.ids : null;
-    }
-
     // a's ids, then any of b's not in it.
     function union(a, b) {
       return a.concat(b.filter(function(id) { return a.indexOf(id) === -1; }));
+    }
+
+    // A random id for a visit: nothing about the customer goes into it.
+    function newVisitId() {
+      var bytes = new Uint8Array(16);
+      if (window.crypto && crypto.getRandomValues) crypto.getRandomValues(bytes);
+      else for (var i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+      return Array.prototype.map.call(bytes, function(b) { return (b < 16 ? '0' : '') + b.toString(16); }).join('');
     }
 
     // Items that had a stepper when the page loaded. A sold-out row has
@@ -788,6 +806,7 @@ router.get('/:device_id', async (req, res) => {
     function openSuggestions(sections, stock) {
       var list = document.getElementById('suggestList');
       var ids  = [];
+      var together = [];   // the ids under "Customers also bought"
       list.innerHTML = '';
       sections.forEach(function(s) {
         var section = document.createElement('section');
@@ -808,6 +827,7 @@ router.get('/:device_id', async (req, res) => {
           items.appendChild(document.querySelector('.menu .item-row[data-id="' + id + '"]').cloneNode(true));
           cart[id].maxQty = unitsLeft(id, stock);
           ids.push(id);
+          if (s.featured) together.push(id);
         });
         section.appendChild(heading);
         section.appendChild(items);
@@ -815,12 +835,15 @@ router.get('/:device_id', async (req, res) => {
       });
       var rec = visitRecord();
       shown = {
-        ids: union(rec ? rec.ids : [], ids),
-        had: union(rec && Array.isArray(rec.had) ? rec.had : [], Object.keys(cart).filter(inCart)),
-        at:  Date.now(),
+        ids:      union(rec ? rec.ids : [], ids),
+        had:      union(rec && Array.isArray(rec.had) ? rec.had : [], Object.keys(cart).filter(inCart)),
+        at:       Date.now(),
+        together: union(rec && Array.isArray(rec.together) ? rec.together : [], together),
+        visit:    rec && typeof rec.visit === 'string' ? rec.visit : newVisitId(),
       };
       stepOpenedAt = performance.now();
       try { sessionStorage.setItem(SUGGEST_KEY, JSON.stringify(shown)); } catch (e) { /* storage unavailable */ }
+      reportShown(ids, together);
 
       showCartLine();
       menuScroll = window.scrollY;
@@ -832,6 +855,23 @@ router.get('/:device_id', async (req, res) => {
       else history.pushState({ suggest: true }, '');
       window.scrollTo(0, 0);
       document.getElementById('suggestTitle').focus({ preventScroll: true });
+    }
+
+    // Tells Insights the step opened with these items. keepalive, so it gets
+    // there even if the customer pays (and leaves the page) right away. Only
+    // for Insights, so a failure is ignored.
+    function reportShown(ids, together) {
+      try {
+        fetch('/buy/' + encodeURIComponent(DEVICE_ID) + '/suggestions-shown', {
+          method:    'POST',
+          headers:   { 'Content-Type': 'application/json' },
+          keepalive: true,
+          body: JSON.stringify({
+            visit: shown.visit,
+            shown: ids.map(function(id) { return { item_id: id, together: together.indexOf(id) !== -1 }; }),
+          }),
+        }).catch(function() {});
+      } catch (e) { /* fetch unavailable */ }
     }
 
     // Back to menu goes through history too, so it and the phone's back
@@ -870,12 +910,14 @@ router.get('/:device_id', async (req, res) => {
     // once the step has been shown this visit, which can't run out while
     // the customer is still on the step.
     function suggestionReport() {
-      var ids = card.classList.contains('suggesting') && shown ? shown.ids : suggestedIds();
-      if (!ids) return undefined;
+      var rec = card.classList.contains('suggesting') && shown ? shown : visitRecord();
+      if (!rec) return undefined;
+      var together = Array.isArray(rec.together) ? rec.together : [];
       return {
-        added: ids
+        visit: rec.visit,
+        added: rec.ids
           .filter(function(id) { return cart[id] && inCart(id); })
-          .map(function(id) { return { item_id: id, quantity: cart[id].qty }; }),
+          .map(function(id) { return { item_id: id, quantity: cart[id].qty, together: together.indexOf(id) !== -1 }; }),
       };
     }
 

@@ -18,6 +18,7 @@ const { getDevice, isTestOn, setTestMode, TEST_MODE_MINUTES, getPause, setPaused
 const { US_TIMEZONES, getSettings, setSetting, normalizeClosedDates, closures, normalizeSuggestions } = require('../settingsStore');
 const { setLocation, getWeatherInsights } = require('../weather');
 const { SIGNIFICANT } = require('../stats');
+const { getSuggestionInsights } = require('../suggestionLog');
 const {
   MAX_BYTES: FIRMWARE_MAX_BYTES, LINK_MINUTES: FIRMWARE_LINK_MINUTES,
   inspectFirmware, saveFirmware, getCurrentFirmware, firmwarePath, firmwareToken, redactFirmwareUrl,
@@ -248,6 +249,9 @@ router.get('/', (req, res) => {
     .share.first span { background: #111; }
     #pairsBox { margin-top: 1.5rem; }
     #pairsBox .by-item { margin-top: 0; padding-top: 0; border-top: none; }
+    .sg-star { color: #f5b400; }
+    .tile-sub { font-size: 0.72rem; color: #999; margin-top: 0.2rem; font-variant-numeric: tabular-nums; }
+    #sgItems { margin-top: 0; padding-top: 0; border-top: none; }
     .fc-row { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.6rem 0; border-top: 1px solid #f0f0f0; }
     .fc-row:first-child { border-top: none; padding-top: 0; }
     .fc-name { font-weight: 600; font-size: 0.9rem; }
@@ -594,6 +598,21 @@ router.get('/', (req, res) => {
           <h3 class="item-group-heading">Often bought together</h3>
           <ul class="by-item" id="pairs"></ul>
         </div>
+      </div>
+
+      <!-- How the buy page's step before payment did over the range. -->
+      <div class="card" data-view="sales" id="sgCard" hidden>
+        <h2>Forgot something?</h2>
+        <div class="tiles" id="sgTiles"></div>
+        <div id="sgSectionsBox" hidden>
+          <h3 class="item-group-heading chart-heading">By section</h3>
+          <div id="sgSections"></div>
+        </div>
+        <div id="sgItemsBox" hidden>
+          <h3 class="item-group-heading chart-heading">Most added</h3>
+          <ul class="by-item" id="sgItems"></ul>
+        </div>
+        <div class="ins-notes" id="sgNotes"></div>
       </div>
 
       <!-- Stock: fixed windows, each card saying which. -->
@@ -1402,6 +1421,7 @@ router.get('/', (req, res) => {
       renderHours(ins.byHour, ins.range.days_counted);
       renderWeekdays(ins.byWeekday, closed);
       renderTopItems(ins.topItems, ins.summary.items, ins.pairs);
+      renderSuggestStats(ins.suggestions, ins.summary.revenue_cents, ins.range);
       renderSellouts(ins.sellouts, closed);
       renderWeather(ins.weather, closed);
       renderForecast(ins.forecast);
@@ -1523,6 +1543,58 @@ router.get('/', (req, res) => {
         readout: DOW_PLURAL[d.dow - 1] + ': ' + avg[i].toFixed(1) + ' orders on average (' + d.orders + ' total)',
       };
     }), 'Busiest: ' + DOW_PLURAL[rows[peak].dow - 1] + ', ' + avg[peak].toFixed(1) + ' orders on average');
+  }
+
+  // The "Forgot something?" step over the range: what it added to paid
+  // orders, how often an order took something from it, and how often a
+  // customer who saw it left without going on to pay. Hidden while the step
+  // is off and has nothing to show for the range.
+  function renderSuggestStats(sg, revenueCents, range) {
+    var cardEl = document.getElementById('sgCard');
+    var any    = sg.visits > 0 || sg.orders > 0;
+    cardEl.hidden = !any && !sg.enabled;
+    if (cardEl.hidden) return;
+    function pct(n, d) { return d ? Math.round(n / d * 100) + '%' : '—'; }
+    function tile(value, label, sub) {
+      return '<div class="tile"><div class="tile-num">' + value + '</div><div class="stat-label">' + label + '</div>' +
+        '<div class="tile-sub">' + sub + '</div></div>';
+    }
+    var left = sg.visits - sg.checked_out;
+    document.getElementById('sgTiles').innerHTML = !any ? '<p class="empty">Not shown in this range.</p>' :
+      tile(money(sg.revenue_cents), 'Extra sales',
+        plural(sg.units, 'item') + (revenueCents ? ' · ' + pct(sg.revenue_cents, revenueCents) + ' of revenue' : '')) +
+      tile(pct(sg.took, sg.orders), 'Took a suggestion', sg.took + ' of ' + plural(sg.orders, 'paid order')) +
+      tile(pct(left, sg.visits), 'Left at the step', sg.visits ? left + ' of ' + plural(sg.visits, 'visit') : 'No visits recorded');
+
+    var sections = any ? sg.sections : [];
+    document.getElementById('sgSectionsBox').hidden = !sections.length;
+    document.getElementById('sgSections').innerHTML = sections.map(function(s) {
+      return '<div class="fc-row">' +
+        '<div><div class="fc-name">' + (s.key === 'together' ? '<span class="sg-star" aria-hidden="true">★</span> ' : '') + escapeAttr(s.name) + '</div>' +
+        '<div class="item-price">Shown in ' + plural(s.visits, 'visit') + '</div></div>' +
+        '<span class="fc-eta">' + s.units + ' added' + (s.units ? ' · ' + money(s.revenue_cents) : '') + '</span>' +
+      '</div>';
+    }).join('');
+
+    var items = any ? sg.items : [];
+    document.getElementById('sgItemsBox').hidden = !items.length;
+    document.getElementById('sgItems').innerHTML = items.map(function(it) {
+      return '<li><span>' + escapeAttr(it.item_name) + '</span><span class="num">' + it.units + ' · ' + money(it.revenue_cents) + '</span></li>';
+    }).join('');
+
+    var notes = [];
+    if (any) {
+      if (sg.visits) {
+        notes.push('Seen in ' + plural(sg.visits, 'visit') + ': ' + sg.checked_out + ' went on to checkout and ' + sg.paid_visits + ' paid.');
+      }
+      notes.push('Extra sales are suggested items customers added after seeing them, on the step or back on the menu, in paid orders. Some might have been bought anyway.');
+      var since = sg.visits_since;
+      if (!since || (range.from && range.from < since)) {
+        notes.push(!since ? 'Visits, and so who left at the step, start being recorded once this update is live.'
+          : 'Visits, and so who left at the step, are recorded from ' + dayDate(since).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) + '.');
+      }
+    }
+    document.getElementById('sgNotes').innerHTML = notes.map(function(t) { return '<p class="hint">' + t + '</p>'; }).join('');
   }
 
   function renderTopItems(rows, totalItems, pairs) {
@@ -3383,11 +3455,14 @@ router.get('/insights', requireAdmin, async (req, res) => {
     const range    = insightsRange(req.query, settings.timezone);
     if (range.error) return res.status(400).json({ error: range.error });
     const closed   = closures(settings);
-    const [insights, weather] = await Promise.all([
+    const [insights, weather, suggestions] = await Promise.all([
       getInsights(settings.timezone, range, closed),
       getWeatherInsights(settings.weather_location, settings.timezone, closed),
+      getSuggestionInsights(settings.timezone, range),
     ]);
-    res.json({ ...insights, weather });
+    // enabled: whether the step is on now (any section ticked).
+    const enabled = settings.suggestions.together || settings.suggestions.categories.length > 0;
+    res.json({ ...insights, weather, suggestions: { ...suggestions, enabled } });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
