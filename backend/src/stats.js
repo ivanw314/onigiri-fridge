@@ -90,4 +90,110 @@ function meanDifference(values) {
   };
 }
 
-module.exports = { SIGNIFICANT, permutationP, meanDifference, seededRandom };
+// ── Tests that run while the data comes in ──────────────────────────────────
+//
+// permutationP's p-value is fair for one look at a fixed amount of data.
+// The holdout test (suggestionLog.js) is looked at again and again while it
+// runs, and a p-value that's checked every day and acted on the first time
+// it dips under 0.05 finds an effect that isn't there far more often than 5%
+// of the time. sequentialTest's p-value stays fair however often it's
+// looked at: a mixture sequential probability ratio test with a normal
+// mixture (Johari, Pekelis and Walsh, "Always valid inference", 2017). At
+// every point in the data so far it asks how much better the difference
+// between the groups is explained by an effect (of a size around tau) than by
+// none, and the p-value is 1 over the most that has ever been. It can only
+// go down as data comes in. Simulated on spend data like a fridge's (some
+// customers never paying, the odd big order, prices drifting), the chance
+// that it ever went under 0.05 with no effect was under 5% over 16,000
+// visits. (Allowing for what was in each cart at Pay would get to an answer
+// faster, but in the same simulations it went under 0.05 with no effect up
+// to 8% of the time, so it isn't done.)
+
+// Units each group needs before the test starts counting: its variance
+// estimates are rough before that, and rough ones can mistake chance for an
+// effect.
+const MIN_EACH = 30;
+// tau, the effect size the test is most ready for, as a share of the mean:
+// steps like the holdout test's are expected to change spend by a few to a
+// few tens of percent.
+const TAU_SHARE = 0.1;
+
+function sums() { return { n: 0, y: 0, yy: 0 }; }
+
+// The test's state for groups a and b as they stand: the difference in
+// means and the log of the evidence ratio. null when it can't say anything
+// yet (no spread in the data, or nothing to scale tau by).
+function sequentialStep(a, b, tauShare) {
+  const variance = (g) => Math.max(0, (g.yy - (g.y * g.y) / g.n) / (g.n - 1));
+  const v   = variance(a) / a.n + variance(b) / b.n;
+  const tau = tauShare * Math.abs((a.y + b.y) / (a.n + b.n));
+  if (!(v > 0) || !(tau > 0)) return null;
+  const t2   = tau * tau;
+  const diff = a.y / a.n - b.y / b.n;
+  return {
+    diff,
+    base: b.y / b.n,
+    logRatio: 0.5 * Math.log(v / (v + t2)) + (t2 * diff * diff) / (2 * v * (v + t2)),
+  };
+}
+
+// rows: [{ group: 'a' | 'b', y }] in the order they came in. Returns { p,
+// direction, estimate, base, a, b }: p, always valid, null until both groups
+// have minEach units (then it starts at 1); direction, the sign of the
+// difference when the evidence was at its strongest (what p is about);
+// estimate, a's mean y less b's now; base, b's mean now; a and b, the units
+// in each.
+function sequentialTest(rows, { minEach = MIN_EACH, tauShare = TAU_SHARE } = {}) {
+  const a = sums(), b = sums();
+  let best = 0;           // the most the log evidence ratio has been
+  let direction = 0;
+  let last = null;
+  for (const r of rows) {
+    if (r.group !== 'a' && r.group !== 'b') continue;
+    const g = r.group === 'a' ? a : b;
+    const y = Number(r.y) || 0;
+    g.n++; g.y += y; g.yy += y * y;
+    if (a.n < minEach || b.n < minEach) continue;
+    const step = sequentialStep(a, b, tauShare);
+    if (!step) continue;
+    last = step;
+    if (step.logRatio > best) { best = step.logRatio; direction = Math.sign(step.diff); }
+  }
+  const ready = a.n >= minEach && b.n >= minEach;
+  return {
+    p:        ready ? Math.min(1, Math.exp(-best)) : null,
+    direction,
+    estimate: last ? last.diff : null,
+    base:     last ? last.base : null,
+    a: a.n,
+    b: b.n,
+  };
+}
+
+// Complementary error function (Numerical Recipes' erfcc, accurate to about
+// 1e-7).
+function erfc(x) {
+  const z = Math.abs(x);
+  const t = 1 / (1 + 0.5 * z);
+  const r = t * Math.exp(-z * z - 1.26551223 + t * (1.00002368 + t * (0.37409196 + t * (0.09678418 +
+    t * (-0.18628806 + t * (0.27886807 + t * (-1.13520398 + t * (1.48851587 + t * (-0.82215223 + t * 0.17087277)))))))));
+  return x >= 0 ? r : 2 - r;
+}
+
+// How likely it is for chance alone to put a share of units in a group at
+// least as far from `share` as `inGroup` of `total` is (two-sided, normal
+// approximation). A tiny value means the assignment isn't working as it
+// should (a "sample ratio mismatch"), and nothing the groups show can be
+// trusted.
+function sampleRatioP(inGroup, total, share) {
+  if (!total || share <= 0 || share >= 1) return 1;
+  const sd = Math.sqrt(total * share * (1 - share));
+  // Continuity correction: counts are whole numbers.
+  const z = Math.max(0, Math.abs(inGroup - total * share) - 0.5) / sd;
+  return Math.min(1, erfc(z / Math.SQRT2));
+}
+
+module.exports = {
+  SIGNIFICANT, permutationP, meanDifference, seededRandom,
+  MIN_EACH, TAU_SHARE, sequentialTest, sampleRatioP,
+};

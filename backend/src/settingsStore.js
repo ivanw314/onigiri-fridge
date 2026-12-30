@@ -34,8 +34,14 @@ const DEFAULTS = {
   // on its "Customers also bought" section (items often bought with what's
   // in the cart), and categories lists the
   // categories (by id) that get a "Popular …" section. Nothing on means no
-  // step. Stored as JSON.
-  suggestions: { together: true, categories: [] },
+  // step. holdout turns on the holdout test: a random share of the customers
+  // who'd see the step skip it, so Insights can compare (see
+  // suggestionLog.js). Stored as JSON.
+  suggestions: { together: true, categories: [], holdout: false },
+  // When the holdout test was last turned on (an ISO time), or null if it
+  // never has been. Insights reports on the test since then, so turning it
+  // on again starts a new one. Set by the server, not the admin panel.
+  holdout_since: null,
 };
 
 async function initSettingsTable() {
@@ -160,19 +166,37 @@ const MAX_SUGGEST_CATEGORIES = 50;
 // Checks the "Forgot something?" settings from the admin panel. Returns them
 // cleaned up, or throws with a message for the admin. Category ids aren't
 // looked up: the buy page only uses ids that still exist.
+// holdout may be left out (saved before it existed): off.
 function normalizeSuggestions(value) {
-  if (!value || typeof value !== 'object') throw new Error('suggestions must be { together, categories }');
-  const { together, categories } = value;
+  if (!value || typeof value !== 'object') throw new Error('suggestions must be { together, categories, holdout }');
+  const { together, categories, holdout = false } = value;
   if (typeof together !== 'boolean') throw new Error('suggestions.together must be true or false');
+  if (typeof holdout !== 'boolean') throw new Error('suggestions.holdout must be true or false');
   if (!Array.isArray(categories) || !categories.every(isUuid))
     throw new Error('suggestions.categories must be a list of category ids');
   // Lower case, as Postgres writes them, or an id in capitals would never match.
   const ids = [...new Set(categories.map((id) => id.toLowerCase()))];
   if (ids.length > MAX_SUGGEST_CATEGORIES) throw new Error(`At most ${MAX_SUGGEST_CATEGORIES} categories can be suggested`);
-  return { together, categories: ids };
+  return { together, categories: ids, holdout };
+}
+
+// A change to the "Forgot something?" settings from the admin panel, applied
+// to the saved ones: together and categories are replaced as a pair, and
+// holdout on its own or with them. Whatever is left out stays as saved, so
+// tapping a section doesn't undo a holdout change made on another device,
+// and the other way round. Throws, like normalizeSuggestions, on a change
+// that isn't one.
+function mergeSuggestions(saved, change) {
+  if (!change || typeof change !== 'object' || Array.isArray(change))
+    throw new Error('suggestions must be { together, categories, holdout }');
+  const sections = change.together !== undefined || change.categories !== undefined;
+  if (!sections && change.holdout === undefined) throw new Error('suggestions must change together and categories, or holdout');
+  const merged = sections ? { together: change.together, categories: change.categories, holdout: saved.holdout } : { ...saved };
+  if (change.holdout !== undefined) merged.holdout = change.holdout;
+  return normalizeSuggestions(merged);
 }
 
 module.exports = {
   US_TIMEZONES, initSettingsTable, getSettings, setSetting, getPrivateSetting, setPrivateSetting,
-  normalizeClosedDates, closures, openDaySql, normalizeSuggestions,
+  normalizeClosedDates, closures, openDaySql, normalizeSuggestions, mergeSuggestions, MAX_SUGGEST_CATEGORIES,
 };

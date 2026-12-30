@@ -14,16 +14,18 @@ const MAX_CART_LINES = 50;
 
 // The buy page's "Forgot something?" report, { visit, added: [{ item_id,
 // together }] } once the customer has seen that step, as the order's lines
-// it covers: [{ item_name, quantity, together }], empty when they added
-// nothing (together: it was under "Customers also bought"). null when the
-// step wasn't shown. Names and quantities come from the order itself, so
-// the page can't put anything in the history that isn't in the cart.
+// it covers: [{ item_id, item_name, quantity, together }], empty when they
+// added nothing (together: it was under "Customers also bought"). null when
+// the step wasn't shown, including { visit, held: true } from a customer the
+// holdout test kept from seeing it. Names and quantities come from the order
+// itself, so the page can't put anything in the history that isn't in the
+// cart.
 function suggestedLines(report, lines) {
-  if (!report || !Array.isArray(report.added)) return null;
+  if (!report || report.held === true || !Array.isArray(report.added)) return null;
   const added = new Map(report.added.filter(Boolean).map((a) => [a.item_id, a]));
   return lines
     .filter(({ item }) => added.has(item.id))
-    .map(({ item, quantity }) => ({ item_name: item.name, quantity, together: added.get(item.id).together === true }));
+    .map(({ item, quantity }) => ({ item_id: item.id, item_name: item.name, quantity, together: added.get(item.id).together === true }));
 }
 
 // The visit id the report carries, for matching this checkout to the step's
@@ -36,7 +38,8 @@ function suggestionVisit(report) {
 // Body: { device_id, test, items: [{ item_id, quantity }, ...], suggestions }
 // test: whether the buy page showed the fridge in test mode.
 // suggestions: optional, which "Forgot something?" items made it into the
-// cart (see suggestedLines). Only recorded in the order's history.
+// cart, or that the holdout test skipped the step (see suggestedLines). Only
+// recorded in the order's history.
 // Creates an internal order covering every distinct item in the cart,
 // creates a single Square Quick Pay link for the whole cart, and returns
 // the checkout URL for the browser to redirect to.
@@ -136,11 +139,14 @@ router.post('/', async (req, res) => {
 
     // Attach the Square order ID so the webhook handler can match it back
     await updateOrder(order.id, { square_order_id });
-    const suggested = suggestedLines(req.body.suggestions, resolvedLines);
-    const visit     = suggested && suggestionVisit(req.body.suggestions);
+    const report    = req.body.suggestions;
+    const held      = Boolean(report && report.held === true);
+    const suggested = suggestedLines(report, resolvedLines);
+    const visit     = (suggested || held) && suggestionVisit(report);
     const detail = {
       ...(order.sandbox && { sandbox: true }),
       ...(suggested && { suggested }),
+      ...(held && { held: true }),
       ...(visit && { visit }),
     };
     await logActivity({

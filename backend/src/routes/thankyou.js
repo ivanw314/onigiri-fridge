@@ -84,11 +84,21 @@ router.get('/', async (req, res) => {
     const DEVICE_ID = ${JSON.stringify(order?.device_id ?? null)};
     // This checkout is over: the buy page's cart starts empty again, and its
     // "Forgot something?" step can show again for this tab's next purchase
-    // without counting that purchase's items as added from this one's.
+    // without counting that purchase's items as added from this one's. The
+    // visit itself goes on (its id and holdout test group), so a customer
+    // who comes straight back for something they forgot stays in the same
+    // group, and Insights counts both purchases as one visit's.
     try {
       if (DEVICE_ID) {
         sessionStorage.removeItem('onigiri_cart_' + DEVICE_ID);
-        sessionStorage.removeItem('onigiri_suggested_' + DEVICE_ID);
+        const key = 'onigiri_suggested_' + DEVICE_ID;
+        let rec = null;
+        try { rec = JSON.parse(sessionStorage.getItem(key) || 'null'); } catch (e) { rec = null; }
+        if (rec && typeof rec.visit === 'string') {
+          sessionStorage.setItem(key, JSON.stringify({ ids: [], had: [], together: [], at: rec.at, visit: rec.visit, arm: rec.arm || null }));
+        } else {
+          sessionStorage.removeItem(key);
+        }
       }
     } catch (e) { /* storage unavailable */ }
     // This order is paid, so the buy page mustn't treat it as a checkout the

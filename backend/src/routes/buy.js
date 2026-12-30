@@ -6,7 +6,7 @@ const { getActiveItems, getCategories } = require('../itemStore');
 const { isTestOn, getDevice } = require('../deviceStore');
 const { getSettings } = require('../settingsStore');
 const { getSuggestionStats } = require('../orderStore');
-const { recordStepShown } = require('../suggestionLog');
+const { recordStepShown, startVisit } = require('../suggestionLog');
 
 const router = Router();
 
@@ -61,9 +61,13 @@ const SUGGEST_TIMEOUT_MS = 1500;
 //   together: item id → { other item id: orders that had both }
 //   sections: one per category picked in the admin panel, in menu order,
 //             { title, items: ids of its items, best sellers first }
+//   holdout:  whether the holdout test is on, so a visit about to see the
+//             step for the first time has the server start it, in a group
+//             (see suggestionLog.js). Never in test mode, whose visits
+//             don't count.
 // Only items on the menu are included; the script leaves out sold-out
 // ones and anything already in the cart.
-async function suggestionData(items, categories) {
+async function suggestionData(items, categories, test) {
   const { suggestions } = await getSettings();
   const picked = categories.filter((c) => suggestions.categories.includes(c.id));
   if (!suggestions.together && !picked.length) return null;
@@ -99,7 +103,7 @@ async function suggestionData(items, categories) {
   })).filter((s) => s.items.length > 0);
 
   if (!Object.keys(together).length && !sections.length) return null;
-  return { together, sections };
+  return { together, sections, holdout: suggestions.holdout && !test };
 }
 
 // promise's value, or onTimeout()'s if it takes longer than ms.
@@ -155,7 +159,7 @@ router.get('/:device_id/stock', async (req, res) => {
 
 // POST /buy/:device_id/suggestions-shown
 // { visit, shown: [{ item_id, together }] }: the "Forgot something?" step
-// just opened, listing these items, for Insights (see suggestionLog.js). A
+// just opened, listing these items; for Insights (see suggestionLog.js). A
 // test-mode visit is marked as one, like a test order.
 router.post('/:device_id/suggestions-shown', async (req, res) => {
   const { device_id } = req.params;
@@ -163,6 +167,31 @@ router.post('/:device_id/suggestions-shown', async (req, res) => {
   if (!getDevice(device_id)) return res.status(404).end();
   const ok = await recordStepShown({ visit_id: visit, device_id, sandbox: isTestOn(device_id), shown });
   res.status(ok ? 204 : 400).end();
+});
+
+// POST /buy/:device_id/suggestions-visit
+// { shown: [{ item_id, together }] }: a visit is about to see the step for
+// the first time while the holdout test is on. Starts the visit, in the test's group drawn here if the test is
+// still on (and the fridge isn't in test mode), and answers { visit, arm }:
+// 'held' skips the step, 'shown' or null sees it. 503 when it can't be
+// recorded now, and the page goes on outside the test.
+router.post('/:device_id/suggestions-visit', async (req, res) => {
+  const { device_id } = req.params;
+  const { shown } = req.body || {};
+  if (!getDevice(device_id)) return res.status(404).end();
+  res.set('Cache-Control', 'no-store');
+  const sandbox = isTestOn(device_id);
+  let test = false;
+  try {
+    test = !sandbox && (await getSettings()).suggestions.holdout;
+  } catch (err) {
+    console.error('[BUY] Settings read failed:', err.message);
+    return res.status(503).end();
+  }
+  const started = await startVisit({ device_id, sandbox, shown, test });
+  if (!started) return res.status(503).end();
+  if (started.error) return res.status(400).json({ error: started.error });
+  res.json(started);
 });
 
 // GET /buy/:device_id
@@ -180,7 +209,7 @@ router.get('/:device_id', async (req, res) => {
   // without them.
   const suggest = items.length
     ? await withTimeout(
-        suggestionData(items, categories).catch((err) => {
+        suggestionData(items, categories, test).catch((err) => {
           console.error('[BUY] Suggestions failed:', err.message);
           return null;
         }),
@@ -673,17 +702,21 @@ router.get('/:device_id', async (req, res) => {
     var SUGGEST     = ${scriptJson(suggest)};
     var SUGGEST_MAX = 3;   // items per section
     // This visit's record of the step: ids, the items it has shown; had,
-    // what was in the cart each time it opened; at, when it last opened.
-    // Neither is offered again (an item taken out of the cart was taken out
-    // on purpose), and ids also lets a checkout say which were added.
-    // together: which of ids were under "Customers also bought"; visit: a
-    // random id that ties the step's report of the visit to its checkout,
-    // for Insights. A visit ends after VISIT_MS, or when the thank-you page
-    // clears it, so a tab left open or reused later starts afresh.
+    // what was in the cart each time it opened. Neither is offered again (an
+    // item taken out of the cart was taken out on purpose), and ids also
+    // lets a checkout say which were added. at: when the customer last
+    // tapped Pay, or the step last opened. together: which of ids were under
+    // "Customers also bought"; visit: a random id that ties the step's
+    // report of the visit to its checkout, for Insights; arm: the visit's
+    // holdout test group, from the server (see joinTest), or null. A visit
+    // ends VISIT_MS after its at, so a tab left open or reused later starts
+    // afresh. A purchase doesn't end it: the thank-you page empties ids, had
+    // and together, so the next purchase gets the step afresh, but keeps the
+    // visit and its group.
     var SUGGEST_KEY = 'onigiri_suggested_' + DEVICE_ID;
     var VISIT_MS    = 30 * 60 * 1000;
     var card        = document.querySelector('.card');
-    var shown       = null;   // { ids, had, at, together, visit }
+    var shown       = null;   // { ids, had, at, together, visit, arm }
     var menuScroll  = 0;
     var cartLine       = document.getElementById('suggestCart');
     var stepOpenedAt   = 0;     // performance.now() when the step last opened
@@ -717,6 +750,23 @@ router.get('/:device_id', async (req, res) => {
     // a's ids, then any of b's not in it.
     function union(a, b) {
       return a.concat(b.filter(function(id) { return a.indexOf(id) === -1; }));
+    }
+
+    // Pay keeps the visit going, in either holdout test group alike.
+    function touchVisit() {
+      var rec = visitRecord();
+      if (!rec) return;
+      rec.at = Date.now();
+      shown = rec;
+      try { sessionStorage.setItem(SUGGEST_KEY, JSON.stringify(rec)); } catch (e) { /* storage unavailable */ }
+    }
+
+    // A record for a visit that starts without the step opening: held back by
+    // the holdout test, or with nothing left to suggest by the time it was
+    // let in.
+    function startRecord(visit, arm) {
+      shown = { ids: [], had: Object.keys(cart).filter(inCart), at: Date.now(), together: [], visit: visit, arm: arm };
+      try { sessionStorage.setItem(SUGGEST_KEY, JSON.stringify(shown)); } catch (e) { /* storage unavailable */ }
     }
 
     // A random id for a visit: nothing about the customer goes into it.
@@ -792,6 +842,9 @@ router.get('/:device_id', async (req, res) => {
     // twice. Empty means nothing new: Pay goes straight to payment.
     function newSuggestions(stock) {
       var rec  = visitRecord();
+      // A held visit skips the step, except in test mode, which is outside
+      // the test (the record may be from before test mode came on).
+      if (rec && rec.arm === 'held' && !TEST_MODE) return [];
       var seen = {};
       if (rec) union(rec.ids, Array.isArray(rec.had) ? rec.had : []).forEach(function(id) { seen[id] = true; });
       return pickSuggestions(stock)
@@ -801,9 +854,43 @@ router.get('/:device_id', async (req, res) => {
         .filter(function(s) { return s.ids.length > 0; });
     }
 
+    // The step's items as reported to the server: [{ item_id, together }].
+    function listed(sections) {
+      var out = [];
+      sections.forEach(function(s) {
+        s.ids.forEach(function(id) { out.push({ item_id: id, together: Boolean(s.featured) }); });
+      });
+      return out;
+    }
+
+    // The holdout test, when the admin has it on: a visit about to see the
+    // step for the first time has the server start it, which puts it in a
+    // group at random: 'held' skips the step for the whole visit, 'shown'
+    // sees it as usual, and Insights compares what the two spend. (null:
+    // the test has been turned off since this page loaded.) The server
+    // records the visit, with what the step would list. Resolves to { visit, arm }, or null if no answer comes within a
+    // couple of seconds: the visit then goes on outside the test, under an
+    // id of its own, so one the server may still have recorded stays apart.
+    function joinTest(sections) {
+      var started = fetch('/buy/' + encodeURIComponent(DEVICE_ID) + '/suggestions-visit', {
+        method:  'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body:    JSON.stringify({ shown: listed(sections) }),
+      })
+        .then(function(r) { return r.ok ? r.json() : null; })
+        .then(function(d) {
+          return d && typeof d.visit === 'string' && (d.arm === 'held' || d.arm === 'shown' || d.arm === null) ? d : null;
+        })
+        .catch(function() { return null; });
+      var giveUp = new Promise(function(resolve) { setTimeout(function() { resolve(null); }, 2500); });
+      return Promise.race([started, giveUp]);
+    }
+
     // Each suggestion is a copy of its row on the menu, stepper and all, and
-    // its + stops at what's left now (on the menu too).
-    function openSuggestions(sections, stock) {
+    // its + stops at what's left now (on the menu too). joined: the visit the
+    // holdout test just started, { visit, arm }, whose opening the server
+    // has recorded already; null otherwise.
+    function openSuggestions(sections, stock, joined) {
       var list = document.getElementById('suggestList');
       var ids  = [];
       var together = [];   // the ids under "Customers also bought"
@@ -839,11 +926,12 @@ router.get('/:device_id', async (req, res) => {
         had:      union(rec && Array.isArray(rec.had) ? rec.had : [], Object.keys(cart).filter(inCart)),
         at:       Date.now(),
         together: union(rec && Array.isArray(rec.together) ? rec.together : [], together),
-        visit:    rec && typeof rec.visit === 'string' ? rec.visit : newVisitId(),
+        visit:    rec && typeof rec.visit === 'string' ? rec.visit : joined ? joined.visit : newVisitId(),
+        arm:      rec ? rec.arm || null : joined ? joined.arm : null,
       };
       stepOpenedAt = performance.now();
       try { sessionStorage.setItem(SUGGEST_KEY, JSON.stringify(shown)); } catch (e) { /* storage unavailable */ }
-      reportShown(ids, together);
+      if (!joined) reportShown(sections);
 
       showCartLine();
       menuScroll = window.scrollY;
@@ -857,19 +945,16 @@ router.get('/:device_id', async (req, res) => {
       document.getElementById('suggestTitle').focus({ preventScroll: true });
     }
 
-    // Tells Insights the step opened with these items. keepalive, so it gets
-    // there even if the customer pays (and leaves the page) right away. Only
-    // for Insights, so a failure is ignored.
-    function reportShown(ids, together) {
+    // Tells Insights the step opened with these sections. keepalive, so it
+    // gets there even if the customer pays (and leaves the page) right away.
+    // Only for Insights, so a failure is ignored.
+    function reportShown(sections) {
       try {
         fetch('/buy/' + encodeURIComponent(DEVICE_ID) + '/suggestions-shown', {
           method:    'POST',
           headers:   { 'Content-Type': 'application/json' },
           keepalive: true,
-          body: JSON.stringify({
-            visit: shown.visit,
-            shown: ids.map(function(id) { return { item_id: id, together: together.indexOf(id) !== -1 }; }),
-          }),
+          body:      JSON.stringify({ visit: shown.visit, shown: listed(sections) }),
         }).catch(function() {});
       } catch (e) { /* fetch unavailable */ }
     }
@@ -906,12 +991,14 @@ router.get('/:device_id', async (req, res) => {
       try { shown = JSON.parse(sessionStorage.getItem(SUGGEST_KEY) || 'null'); } catch (err) { /* storage unavailable */ }
     });
 
-    // Which suggestions are in the cart now, for the order's history. Only
-    // once the step has been shown this visit, which can't run out while
-    // the customer is still on the step.
+    // Which suggestions are in the cart now, for the order's history, or
+    // that the holdout test kept the step away. Only once the step has been
+    // shown (or held back) this visit, which can't run out while the
+    // customer is still on the step.
     function suggestionReport() {
       var rec = card.classList.contains('suggesting') && shown ? shown : visitRecord();
       if (!rec) return undefined;
+      if (rec.arm === 'held' && !TEST_MODE) return { visit: rec.visit, held: true };
       var together = Array.isArray(rec.together) ? rec.together : [];
       return {
         visit: rec.visit,
@@ -937,6 +1024,7 @@ router.get('/:device_id', async (req, res) => {
       // The second tap of a double tap on Pay would land on the step's Pay,
       // in the same place, and skip the step before it could be read.
       if (onStep && performance.now() - stepOpenedAt < STEP_SETTLE_MS) return;
+      touchVisit();
       if (!SUGGEST || onStep || !newSuggestions(null).length) {
         checkout();
         return;
@@ -948,21 +1036,52 @@ router.get('/:device_id', async (req, res) => {
       var check = ++stockCheck;
       freshStock().then(function(stock) {
         if (check !== stockCheck) return;
-        checkingStock = false;
-        recompute();
         // The steppers still work meanwhile: the cart may be empty now.
-        if (!Object.keys(cart).some(inCart)) return;
-        var picks = newSuggestions(stock);
-        if (picks.length) openSuggestions(picks, stock);
-        else checkout();
+        var picks = Object.keys(cart).some(inCart) ? newSuggestions(stock) : [];
+        // A visit's first step, with the holdout test on, waits for the
+        // server to start the visit in a group; later ones keep it (a held
+        // visit never gets this far again).
+        if (!picks.length || visitRecord() || !SUGGEST.holdout) {
+          checkingStock = false;
+          recompute();
+          if (!Object.keys(cart).some(inCart)) return;
+          if (!picks.length) checkout();
+          else openSuggestions(picks, stock, null);
+          return;
+        }
+        joinTest(picks).then(function(joined) {
+          if (check !== stockCheck) return;
+          checkingStock = false;
+          recompute();
+          if (!Object.keys(cart).some(inCart)) return;
+          if (joined && joined.arm === 'held') {
+            // Kept from the step, then straight on to payment. The record
+            // keeps the step away for the rest of the visit.
+            startRecord(joined.visit, 'held');
+            checkout();
+            return;
+          }
+          // The cart may have changed while the server answered.
+          picks = newSuggestions(stock);
+          if (picks.length) openSuggestions(picks, stock, joined);
+          else {
+            if (joined) startRecord(joined.visit, joined.arm);
+            checkout();
+          }
+        });
       });
     });
 
-    function checkout() {
-      var cartItems = Object.keys(cart)
+    // The cart as checkout takes it: [{ item_id, quantity }].
+    function cartItems() {
+      return Object.keys(cart)
         .filter(function(id) { return cart[id].qty > 0; })
         .map(function(id) { return { item_id: id, quantity: cart[id].qty }; });
-      if (!cartItems.length) return;
+    }
+
+    function checkout() {
+      var items = cartItems();
+      if (!items.length) return;
 
       checkingOut         = true;
       payBtn.disabled     = true;
@@ -972,7 +1091,7 @@ router.get('/:device_id', async (req, res) => {
       fetch('/api/checkout', {
         method:  'POST',
         headers: { 'Content-Type': 'application/json' },
-        body:    JSON.stringify({ device_id: DEVICE_ID, test: TEST_MODE, items: cartItems, suggestions: suggestionReport() }),
+        body:    JSON.stringify({ device_id: DEVICE_ID, test: TEST_MODE, items: items, suggestions: suggestionReport() }),
       }).then(function(res) {
         return res.json().then(function(data) {
           // Test mode turned on or off since this page loaded. The cart is

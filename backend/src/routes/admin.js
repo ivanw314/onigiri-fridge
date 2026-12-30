@@ -15,10 +15,10 @@ const {
 } = require('../itemStore');
 const { createRefund, sandboxConfigured, sandboxWebhookUrl } = require('../square');
 const { getDevice, isTestOn, setTestMode, TEST_MODE_MINUTES, getPause, setPaused, PAUSE_NOTE_MAX } = require('../deviceStore');
-const { US_TIMEZONES, getSettings, setSetting, normalizeClosedDates, closures, normalizeSuggestions } = require('../settingsStore');
+const { US_TIMEZONES, getSettings, setSetting, normalizeClosedDates, closures, mergeSuggestions } = require('../settingsStore');
 const { setLocation, getWeatherInsights } = require('../weather');
 const { SIGNIFICANT } = require('../stats');
-const { getSuggestionInsights } = require('../suggestionLog');
+const { getSuggestionInsights, HOLDOUT_SHARE } = require('../suggestionLog');
 const {
   MAX_BYTES: FIRMWARE_MAX_BYTES, LINK_MINUTES: FIRMWARE_LINK_MINUTES,
   inspectFirmware, saveFirmware, getCurrentFirmware, firmwarePath, firmwareToken, redactFirmwareUrl,
@@ -250,6 +250,11 @@ router.get('/', (req, res) => {
     #pairsBox { margin-top: 1.5rem; }
     #pairsBox .by-item { margin-top: 0; padding-top: 0; border-top: none; }
     .sg-star { color: #f5b400; }
+    .ho-grid { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; font-size: 0.88rem; }
+    .ho-grid > span { padding: 0.45rem 0 0.45rem 1rem; border-top: 1px solid #f0f0f0; text-align: right; font-variant-numeric: tabular-nums; }
+    .ho-grid > .ho-label { padding-left: 0; text-align: left; overflow-wrap: anywhere; }
+    .ho-grid > .ho-head { border-top: none; padding-top: 0; font-size: 0.72rem; font-weight: 600; color: #999; }
+    .tiles > .empty { grid-column: 1 / -1; }
     .tile-sub { font-size: 0.72rem; color: #999; margin-top: 0.2rem; font-variant-numeric: tabular-nums; }
     #sgItems { margin-top: 0; padding-top: 0; border-top: none; }
     .fc-row { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.6rem 0; border-top: 1px solid #f0f0f0; }
@@ -526,6 +531,9 @@ router.get('/', (req, res) => {
         <p class="status-sub" style="margin:-0.5rem 0 1rem">Suggestions shown after a customer taps Pay, up to 3 per section. Items already in the cart or sold out are left out, and so is a category the cart already has something from. Shown only when there&rsquo;s something to suggest. If the customer goes back to the menu and pays again, it comes back only with items they haven&rsquo;t been shown yet. Saved as you tap.</p>
         <div class="chips" id="suggestChips" role="group" aria-label="Sections to suggest"><p class="empty">Loading&#x2026;</p></div>
         <p class="status-sub" id="suggestNote"></p>
+        <h3 class="item-group-heading chart-heading">Holdout test</h3>
+        <p class="status-sub" style="margin:0 0 0.75rem">Is the step adding sales, or taking credit for things customers would have bought anyway? While this is on, a random 1 in ${Math.round(1 / HOLDOUT_SHARE)} customers who&rsquo;d see the step skip it, and Insights &rarr; Sales compares what the two groups spend. It takes a while: at one fridge&rsquo;s traffic, a big difference (around 20% more spend) shows up in a few months, a modest one (10%) in most of a year, and a small one may never. Check it as often as you like, and turn it off once it has an answer. Off pauses it; on again carries on the same test.</p>
+        <div class="chips" id="holdoutChips" role="group" aria-label="Holdout test"></div>
         <p class="msg" id="suggestMsg"></p>
       </div>
     </section>
@@ -613,6 +621,11 @@ router.get('/', (req, res) => {
           <ul class="by-item" id="sgItems"></ul>
         </div>
         <div class="ins-notes" id="sgNotes"></div>
+        <!-- The holdout test: the whole test, whatever the range. -->
+        <div id="sgTestBox" hidden>
+          <h3 class="item-group-heading chart-heading">Holdout test</h3>
+          <div id="sgTest"></div>
+        </div>
       </div>
 
       <!-- Stock: fixed windows, each card saying which. -->
@@ -1552,8 +1565,9 @@ router.get('/', (req, res) => {
   function renderSuggestStats(sg, revenueCents, range) {
     var cardEl = document.getElementById('sgCard');
     var any    = sg.visits > 0 || sg.orders > 0;
-    cardEl.hidden = !any && !sg.enabled;
+    cardEl.hidden = !any && !sg.test && !sg.enabled;
     if (cardEl.hidden) return;
+    renderHoldout(sg.test, sg.holdout_on, sg.holdout_since);
     function pct(n, d) { return d ? Math.round(n / d * 100) + '%' : '—'; }
     function tile(value, label, sub) {
       return '<div class="tile"><div class="tile-num">' + value + '</div><div class="stat-label">' + label + '</div>' +
@@ -1595,6 +1609,66 @@ router.get('/', (req, res) => {
       }
     }
     document.getElementById('sgNotes').innerHTML = notes.map(function(t) { return '<p class="hint">' + t + '</p>'; }).join('');
+  }
+
+  // The holdout test since it was first turned on, whatever the range: the
+  // customers who saw the step against those it was kept from at random (a
+  // customer is a visit that tapped Pay with something to suggest), and the
+  // verdict on what they spent. Shown while the test is on or has results.
+  function renderHoldout(t, on, since) {
+    var box = document.getElementById('sgTestBox');
+    box.hidden = !t && !on;
+    if (box.hidden) return;
+    var el = document.getElementById('sgTest');
+    var started = since ? dayDate(since).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : null;
+    var status = on ? 'On' + (started ? ' since ' + started : '') : 'Paused: everyone sees the step';
+    if (!t) {
+      el.innerHTML = '<p class="empty">' + status + '. No customers in the test yet: each one counts from two hours after they tap Pay.</p>';
+      return;
+    }
+    var a = t.shown;
+    var b = t.held;
+    function per(n, d) { return d ? n / d : null; }
+    function row(label, x, y, show) {
+      return '<span class="ho-label">' + label + '</span><span>' + (x === null ? '—' : show(x)) + '</span><span>' +
+        (y === null ? '—' : show(y)) + '</span>';
+    }
+    function pctOf(v) { return Math.round(v * 100) + '%'; }
+    var html = '<div class="ho-grid">' +
+      '<span class="ho-head"></span><span class="ho-head">Saw it</span><span class="ho-head">Skipped</span>' +
+      row('Customers', a.visits, b.visits, String) +
+      row('Paid', per(a.paid, a.visits), per(b.paid, b.visits), pctOf) +
+      row('Items each', per(a.items, a.visits), per(b.items, b.visits), function(v) { return v.toFixed(2); }) +
+      row('Spend each', per(a.revenue_cents, a.visits), per(b.revenue_cents, b.visits), money) +
+      '</div>';
+
+    var starred = false;
+    var verdict;
+    if (!t.balanced) {
+      verdict = 'Something&rsquo;s wrong with the test: the share of customers who skipped the step is too far from 1 in ' +
+        Math.round(1 / t.share) + ' to be chance, so its figures can&rsquo;t be trusted.';
+    } else if (t.p === null) {
+      verdict = 'Too early to tell: the comparison starts once each group has ' + t.min_each + ' customers (' +
+        a.visits + ' saw the step and ' + b.visits + ' skipped it so far).';
+    } else {
+      var cents = Math.round(t.estimate_cents);
+      var pct   = t.base_cents > 0 ? Math.round(t.estimate_cents / t.base_cents * 100) : 0;
+      var size  = money(Math.abs(cents)) + (pct ? ' (' + (pct > 0 ? '+' : '−') + Math.abs(pct) + '%)' : '');
+      // The star is for the direction the evidence was strongest in; if the
+      // figure has since swung the other way, it isn't an answer.
+      if (cents && isSig(t.p) && Math.sign(cents) === t.direction) {
+        starred = true;
+        verdict = (cents > 0 ? 'The step adds about ' : 'The step costs about ') + size + '* per customer.';
+      } else {
+        verdict = (on ? 'No clear answer yet: ' : 'No clear answer: ') + 'customers who saw the step spent ' +
+          (cents ? 'about ' + size + (cents > 0 ? ' more' : ' less') : 'about the same') + ' each, which could be chance.';
+      }
+    }
+    el.innerHTML = html + '<p class="wx-verdict">' + verdict + '</p>' +
+      '<p class="hint" style="margin:0.6rem 0 0">' + status + '. ' + (on ? '' : 'While it&rsquo;s on, ') + '1 in ' + Math.round(1 / t.share) +
+      ' customers who&rsquo;d see the step skip it, picked at random. Each counts from two hours after they tap Pay; ' +
+      'Spend each counts those who didn&rsquo;t pay as $0. The verdict is fair however often you check.' +
+      (starred ? ' * means p &lt; 0.05.' : '') + '</p>';
   }
 
   function renderTopItems(rows, totalItems, pairs) {
@@ -2659,11 +2733,12 @@ router.get('/', (req, res) => {
   // the category cache, so a new category shows up here as soon as it's added.
   // The chips wait for both: drawn before the categories had loaded, they'd
   // show no category picked, and a tap would save over the real picks.
-  var suggestSettings  = null;    // { together, categories } as shown, once loaded
+  var suggestSettings  = null;    // { together, categories, holdout } as shown, once loaded
   var savedSuggest     = null;    // as the server last confirmed it
   var savingSuggest    = false;
   var suggestQueued    = false;   // tapped again while a save was under way
   var suggestSaves     = 0;       // saves started, to spot a read from before one
+  var suggestChanged   = {};      // parts tapped since the last save started: sections, holdout
   var categoriesLoaded = false;
   var suggestChips     = document.getElementById('suggestChips');
   var suggestMsg       = document.getElementById('suggestMsg');
@@ -2682,6 +2757,10 @@ router.get('/', (req, res) => {
       return '<button class="chip' + (c.on ? ' active' : '') + '" data-key="' + escapeAttr(c.key) + '" aria-pressed="' + c.on + '">' +
         escapeAttr(c.label) + '</button>';
     }).join('');
+    var holdoutOn = suggestSettings.holdout === true;
+    document.getElementById('holdoutChips').innerHTML =
+      '<button class="chip' + (holdoutOn ? ' active' : '') + '" aria-pressed="' + holdoutOn + '">' +
+        (holdoutOn ? 'On' : 'Off') + '</button>';
     var anyOn = suggestSettings.together || categories.some(suggestingCategory);
     document.getElementById('suggestNote').textContent =
       !anyOn ? 'All off: Pay goes straight to payment.'
@@ -2712,18 +2791,28 @@ router.get('/', (req, res) => {
   }
 
   // Taps made while a save is under way go in one more save once it's done,
-  // rather than being lost.
+  // rather than being lost. Only the parts tapped are sent (the sections, or
+  // the holdout test), so the other stays as saved, even if another device
+  // changed it since this page last refreshed.
   function saveSuggest() {
     if (savingSuggest) { suggestQueued = true; return; }
     savingSuggest = true;
     suggestQueued = false;
     suggestSaves++;
-    api('PATCH', '/admin/settings', { suggestions: suggestSettings }).then(function(d) {
+    var change = {};
+    if (suggestChanged.sections) {
+      change.together   = suggestSettings.together;
+      change.categories = suggestSettings.categories;
+    }
+    if (suggestChanged.holdout) change.holdout = suggestSettings.holdout === true;
+    suggestChanged = {};
+    api('PATCH', '/admin/settings', { suggestions: change }).then(function(d) {
       savedSuggest = d.settings.suggestions;
       if (!suggestQueued) suggestSettings = savedSuggest;
     }).catch(function(err) {
       suggestSettings = savedSuggest;
       suggestQueued   = false;
+      suggestChanged  = {};
       flashMsg(suggestMsg, 'msg err', err.message, 5000);
     }).finally(function() {
       savingSuggest = false;
@@ -2740,11 +2829,25 @@ router.get('/', (req, res) => {
     var next = {
       together:   suggestSettings.together,
       categories: suggestSettings.categories.filter(function(id) { return findCategory(id); }),
+      holdout:    suggestSettings.holdout === true,
     };
     if (key === 'together') next.together = !next.together;
     else if (next.categories.indexOf(key) === -1) next.categories.push(key);
     else next.categories = next.categories.filter(function(id) { return id !== key; });
     suggestSettings = next;
+    suggestChanged.sections = true;
+    renderSuggest();
+    saveSuggest();
+  });
+
+  document.getElementById('holdoutChips').addEventListener('click', function(e) {
+    if (!e.target.closest('.chip') || !suggestSettings || !categoriesLoaded) return;
+    suggestSettings = {
+      together:   suggestSettings.together,
+      categories: suggestSettings.categories.filter(function(id) { return findCategory(id); }),
+      holdout:    suggestSettings.holdout !== true,
+    };
+    suggestChanged.holdout = true;
     renderSuggest();
     saveSuggest();
   });
@@ -2782,6 +2885,7 @@ router.get('/', (req, res) => {
               }).join(', ') + ' from &ldquo;Forgot something?&rdquo;'
             : '. Added nothing from &ldquo;Forgot something?&rdquo;';
         }
+        if (d.held) text += '. Skipped &ldquo;Forgot something?&rdquo; for the holdout test';
         break;
       case 'checkout_cancelled': text = d.test_mode_ended ? 'Test mode ended &#x2014; open test checkout cancelled' : 'Customer went back to edit their cart &#x2014; checkout cancelled'; break;
       case 'checkout_expired':   text = 'Checkout expired unpaid &#x2014; fridge was never unlocked'; break;
@@ -3458,11 +3562,19 @@ router.get('/insights', requireAdmin, async (req, res) => {
     const [insights, weather, suggestions] = await Promise.all([
       getInsights(settings.timezone, range, closed),
       getWeatherInsights(settings.weather_location, settings.timezone, closed),
-      getSuggestionInsights(settings.timezone, range),
+      getSuggestionInsights(settings.timezone, range, null, settings.holdout_since),
     ]);
-    // enabled: whether the step is on now (any section ticked).
+    // enabled: whether the step is on now (any section ticked). holdout_on:
+    // whether the holdout test is, and holdout_since the store-local day it
+    // was last turned on (null if never).
     const enabled = settings.suggestions.together || settings.suggestions.categories.length > 0;
-    res.json({ ...insights, weather, suggestions: { ...suggestions, enabled } });
+    const holdoutSince = settings.holdout_since
+      ? new Intl.DateTimeFormat('en-CA', { timeZone: settings.timezone }).format(new Date(settings.holdout_since))
+      : null;
+    res.json({
+      ...insights, weather,
+      suggestions: { ...suggestions, enabled, holdout_on: settings.suggestions.holdout, holdout_since: holdoutSince },
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -3494,8 +3606,11 @@ router.get('/settings', requireAdmin, async (req, res) => {
 });
 
 // closed_dates is the whole list of closed date ranges, [{ from, to }],
-// replacing the saved one. suggestions is the "Forgot something?" step's
-// { together, categories }, also replaced whole.
+// replacing the saved one. suggestions changes the "Forgot something?"
+// step's { together, categories, holdout }: together and categories as a
+// pair, holdout on its own or with them (see mergeSuggestions). Turning
+// holdout on the first time starts the test (holdout_since); turning it off
+// and on again carries on the same one.
 router.patch('/settings', requireAdmin, async (req, res) => {
   const { timezone, closed_days } = req.body || {};
   let closedDates = req.body && req.body.closed_dates;
@@ -3511,14 +3626,19 @@ router.patch('/settings', requireAdmin, async (req, res) => {
   if (closedDates !== undefined) {
     try { closedDates = normalizeClosedDates(closedDates); } catch (err) { return res.status(400).json({ error: err.message }); }
   }
+  let current = null;
   if (suggestions !== undefined) {
-    try { suggestions = normalizeSuggestions(suggestions); } catch (err) { return res.status(400).json({ error: err.message }); }
+    try { current = await getSettings(); } catch (err) { return res.status(500).json({ error: err.message }); }
+    try { suggestions = mergeSuggestions(current.suggestions, suggestions); } catch (err) { return res.status(400).json({ error: err.message }); }
   }
   try {
     if (timezone !== undefined) await setSetting('timezone', timezone);
     if (closed_days !== undefined) await setSetting('closed_days', [...new Set(closed_days)].sort().join(','));
     if (closedDates !== undefined) await setSetting('closed_dates', JSON.stringify(closedDates));
-    if (suggestions !== undefined) await setSetting('suggestions', JSON.stringify(suggestions));
+    if (suggestions !== undefined) {
+      if (suggestions.holdout && !current.holdout_since) await setSetting('holdout_since', new Date().toISOString());
+      await setSetting('suggestions', JSON.stringify(suggestions));
+    }
     res.json({ settings: await getSettings() });
   } catch (err) {
     res.status(500).json({ error: err.message });
