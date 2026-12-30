@@ -1,5 +1,5 @@
 'use strict';
-const { pool } = require('./db');
+const { pool, isUuid } = require('./db');
 
 // Store-wide settings the admin can change from the panel. Kept in the
 // database rather than env vars so a change takes effect immediately and
@@ -30,6 +30,12 @@ const DEFAULTS = {
   // from coordinates), lat, lon, place, station, station_name, forecast_url.
   // Stored as JSON.
   weather_location: null,
+  // The buy page's "Forgot something?" step, shown after Pay: together turns
+  // on its "Customers also bought" section (items often bought with what's
+  // in the cart), and categories lists the
+  // categories (by id) that get a "Popular …" section. Nothing on means no
+  // step. Stored as JSON.
+  suggestions: { together: true, categories: [] },
 };
 
 async function initSettingsTable() {
@@ -50,6 +56,11 @@ async function getSettings() {
   for (const { key, value } of rows) {
     if (key === 'closed_days') settings.closed_days = value ? value.split(',').map(Number) : [];
     else if (key === 'closed_dates' || key === 'weather_location') settings[key] = JSON.parse(value);
+    // A broken value (only possible by editing the database) falls back to
+    // the default, so the admin panel can still load and save over it.
+    else if (key === 'suggestions') {
+      try { settings.suggestions = normalizeSuggestions(JSON.parse(value)); } catch { /* keep the default */ }
+    }
     else if (key in DEFAULTS) settings[key] = value;
   }
   return settings;
@@ -142,7 +153,26 @@ function openDaySql(d, n) {
   return `(EXTRACT(ISODOW FROM ${d})::int <> ALL($${n}::int[]) AND ${d}::date <> ALL($${n + 1}::date[]))`;
 }
 
+// ── "Forgot something?" ───────────────────────────────────────────────────────
+
+const MAX_SUGGEST_CATEGORIES = 50;
+
+// Checks the "Forgot something?" settings from the admin panel. Returns them
+// cleaned up, or throws with a message for the admin. Category ids aren't
+// looked up: the buy page only uses ids that still exist.
+function normalizeSuggestions(value) {
+  if (!value || typeof value !== 'object') throw new Error('suggestions must be { together, categories }');
+  const { together, categories } = value;
+  if (typeof together !== 'boolean') throw new Error('suggestions.together must be true or false');
+  if (!Array.isArray(categories) || !categories.every(isUuid))
+    throw new Error('suggestions.categories must be a list of category ids');
+  // Lower case, as Postgres writes them, or an id in capitals would never match.
+  const ids = [...new Set(categories.map((id) => id.toLowerCase()))];
+  if (ids.length > MAX_SUGGEST_CATEGORIES) throw new Error(`At most ${MAX_SUGGEST_CATEGORIES} categories can be suggested`);
+  return { together, categories: ids };
+}
+
 module.exports = {
   US_TIMEZONES, initSettingsTable, getSettings, setSetting, getPrivateSetting, setPrivateSetting,
-  normalizeClosedDates, closures, openDaySql,
+  normalizeClosedDates, closures, openDaySql, normalizeSuggestions,
 };

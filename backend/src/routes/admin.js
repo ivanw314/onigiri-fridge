@@ -15,7 +15,7 @@ const {
 } = require('../itemStore');
 const { createRefund, sandboxConfigured, sandboxWebhookUrl } = require('../square');
 const { getDevice, isTestOn, setTestMode, TEST_MODE_MINUTES, getPause, setPaused, PAUSE_NOTE_MAX } = require('../deviceStore');
-const { US_TIMEZONES, getSettings, setSetting, normalizeClosedDates, closures } = require('../settingsStore');
+const { US_TIMEZONES, getSettings, setSetting, normalizeClosedDates, closures, normalizeSuggestions } = require('../settingsStore');
 const { setLocation, getWeatherInsights } = require('../weather');
 const {
   MAX_BYTES: FIRMWARE_MAX_BYTES, LINK_MINUTES: FIRMWARE_LINK_MINUTES,
@@ -509,6 +509,14 @@ router.get('/', (req, res) => {
           <p class="msg" id="addCategoryMsg"></p>
         </div>
       </div>
+
+      <div class="card">
+        <h2>Forgot something?</h2>
+        <p class="status-sub" style="margin:-0.5rem 0 1rem">Suggestions shown after a customer taps Pay, up to 3 per section. Items already in the cart or sold out are left out, and so is a category the cart already has something from. Shown once per visit, and only when there&rsquo;s something to suggest. Saved as you tap.</p>
+        <div class="chips" id="suggestChips" role="group" aria-label="Sections to suggest"><p class="empty">Loading&#x2026;</p></div>
+        <p class="status-sub" id="suggestNote"></p>
+        <p class="msg" id="suggestMsg"></p>
+      </div>
     </section>
 
     <section class="tab" data-tab="orders" hidden>
@@ -905,7 +913,7 @@ router.get('/', (req, res) => {
 
   var TAB_REFRESH = {
     home:     { every: 30000, run: function() { refreshStats(); refreshItems(); refreshLatestOrders(); } },
-    items:    { every: 30000, run: function() { refreshCategories(); refreshItems(); } },
+    items:    { every: 30000, run: function() { refreshCategories(); refreshItems(); refreshSuggest(); } },
     orders:   { every: 30000, run: function() { refreshOrders(); } },
     insights: { every: 60000, run: function() { refreshInsights(); } },
     device:   { every: 10000, run: function() { refreshEvents(); showStoreTime(); refreshBroker(); } },
@@ -2394,6 +2402,7 @@ router.get('/', (req, res) => {
         return input === document.activeElement || (c && input.value !== c.name);
       });
       categories = cats;
+      categoriesLoaded = true;
       if (force || !renaming) {
         el.innerHTML = cats.length ? cats.map(function(c, i) {
           return '<div class="cat-row" data-id="' + c.id + '">' +
@@ -2407,6 +2416,7 @@ router.get('/', (req, res) => {
       }
       var newItemCategory = document.getElementById('newItemCategory');
       newItemCategory.innerHTML = categoryOptions(newItemCategory.value);
+      renderSuggest();
       // A deleted category's items still carry its id in the cache, which
       // groupItems already treats as uncategorized, so no refetch is needed.
       renderItems();
@@ -2454,6 +2464,102 @@ router.get('/', (req, res) => {
       .finally(function() { btn.disabled = false; });
   });
 
+  // ── Forgot something? ───────────────────────────────────────────────────────
+  // Which sections the buy page's step after Pay shows: "Often bought
+  // together", and "Popular …" for any category. A store setting, drawn from
+  // the category cache, so a new category shows up here as soon as it's added.
+  // The chips wait for both: drawn before the categories had loaded, they'd
+  // show no category picked, and a tap would save over the real picks.
+  var suggestSettings  = null;    // { together, categories } as shown, once loaded
+  var savedSuggest     = null;    // as the server last confirmed it
+  var savingSuggest    = false;
+  var suggestQueued    = false;   // tapped again while a save was under way
+  var suggestSaves     = 0;       // saves started, to spot a read from before one
+  var categoriesLoaded = false;
+  var suggestChips     = document.getElementById('suggestChips');
+  var suggestMsg       = document.getElementById('suggestMsg');
+
+  function suggestingCategory(c) {
+    return suggestSettings.categories.indexOf(c.id) !== -1;
+  }
+
+  function renderSuggest() {
+    if (!suggestSettings || !categoriesLoaded) return;
+    var chips = [{ key: 'together', label: 'Customers also bought', on: suggestSettings.together }]
+      .concat(categories.map(function(c) {
+        return { key: c.id, label: 'Popular ' + c.name, on: suggestingCategory(c) };
+      }));
+    suggestChips.innerHTML = chips.map(function(c) {
+      return '<button class="chip' + (c.on ? ' active' : '') + '" data-key="' + escapeAttr(c.key) + '" aria-pressed="' + c.on + '">' +
+        escapeAttr(c.label) + '</button>';
+    }).join('');
+    var anyOn = suggestSettings.together || categories.some(suggestingCategory);
+    document.getElementById('suggestNote').textContent =
+      !anyOn ? 'All off: Pay goes straight to payment.'
+      : !categories.length ? 'Add categories such as Drinks or Desserts above to suggest their best sellers too.'
+      : '';
+  }
+
+  // Taken as a settings read starts and handed to showSavedSuggest with its
+  // answer, which is used only if no save started meanwhile: a read the
+  // server answered before a save can arrive after it, and would undo a tap.
+  function suggestReadStamp() {
+    return savingSuggest ? -1 : suggestSaves;
+  }
+
+  // The settings as saved, shown unless a change made here is still saving.
+  function showSavedSuggest(saved, stamp) {
+    if (stamp !== suggestSaves) return;
+    savedSuggest = saved;
+    if (savingSuggest || suggestQueued) return;
+    suggestSettings = saved;
+    renderSuggest();
+  }
+
+  // Picks up a change made on another device when the Items tab refreshes.
+  function refreshSuggest() {
+    var stamp = suggestReadStamp();
+    api('GET', '/admin/settings').then(function(d) { showSavedSuggest(d.settings.suggestions, stamp); }).catch(function() {});
+  }
+
+  // Taps made while a save is under way go in one more save once it's done,
+  // rather than being lost.
+  function saveSuggest() {
+    if (savingSuggest) { suggestQueued = true; return; }
+    savingSuggest = true;
+    suggestQueued = false;
+    suggestSaves++;
+    api('PATCH', '/admin/settings', { suggestions: suggestSettings }).then(function(d) {
+      savedSuggest = d.settings.suggestions;
+      if (!suggestQueued) suggestSettings = savedSuggest;
+    }).catch(function(err) {
+      suggestSettings = savedSuggest;
+      suggestQueued   = false;
+      flashMsg(suggestMsg, 'msg err', err.message, 5000);
+    }).finally(function() {
+      savingSuggest = false;
+      if (suggestQueued) saveSuggest();
+      else renderSuggest();
+    });
+  }
+
+  suggestChips.addEventListener('click', function(e) {
+    var chip = e.target.closest('.chip');
+    if (!chip || !suggestSettings || !categoriesLoaded) return;
+    var key = chip.getAttribute('data-key');
+    // Deleted categories' ids are dropped on the way.
+    var next = {
+      together:   suggestSettings.together,
+      categories: suggestSettings.categories.filter(function(id) { return findCategory(id); }),
+    };
+    if (key === 'together') next.together = !next.together;
+    else if (next.categories.indexOf(key) === -1) next.categories.push(key);
+    else next.categories = next.categories.filter(function(id) { return id !== key; });
+    suggestSettings = next;
+    renderSuggest();
+    saveSuggest();
+  });
+
   // ── Device ──────────────────────────────────────────────────────────────────
 
   // Wording and colour for activity log rows, shared by this tab's list and
@@ -2477,7 +2583,17 @@ router.get('/', (req, res) => {
     var d = r.detail || {};
     var text;
     switch (r.event) {
-      case 'checkout_started':   text = d.sandbox ? 'Test checkout started &#x2014; sent to Square&#x2019;s sandbox' : 'Checkout started &#x2014; sent to Square'; break;
+      case 'checkout_started':
+        text = d.sandbox ? 'Test checkout started &#x2014; sent to Square&#x2019;s sandbox' : 'Checkout started &#x2014; sent to Square';
+        // Saw the buy page's "Forgot something?" step before paying.
+        if (d.suggested) {
+          text += d.suggested.length
+            ? '. Added ' + d.suggested.map(function(l) {
+                return escapeAttr(l.item_name) + (l.quantity > 1 ? ' &#xd7;' + l.quantity : '');
+              }).join(', ') + ' from &ldquo;Forgot something?&rdquo;'
+            : '. Added nothing from &ldquo;Forgot something?&rdquo;';
+        }
+        break;
       case 'checkout_cancelled': text = d.test_mode_ended ? 'Test mode ended &#x2014; open test checkout cancelled' : 'Customer went back to edit their cart &#x2014; checkout cancelled'; break;
       case 'checkout_expired':   text = 'Checkout expired unpaid &#x2014; fridge was never unlocked'; break;
       case 'checkout_failed':    text = 'Couldn&#x2019;t create the Square checkout: ' + escapeAttr(d.error); break;
@@ -2818,6 +2934,7 @@ router.get('/', (req, res) => {
   }
 
   function loadSettings() {
+    var suggestStamp = suggestReadStamp();
     api('GET', '/admin/settings').then(function(d) {
       tzSelect.innerHTML = '';
       d.timezones.forEach(function(tz) {
@@ -2833,6 +2950,7 @@ router.get('/', (req, res) => {
       renderLatestOrders();
       if (!savingDays) { closedDays = d.settings.closed_days; renderOpenDays(); }
       if (!savingDates) { closedDates = d.settings.closed_dates; renderClosedDates(); }
+      showSavedSuggest(d.settings.suggestions, suggestStamp);
       renderWeatherPlace(d.settings.weather_location);
     }).catch(function() {});
   }
@@ -3154,11 +3272,13 @@ router.get('/settings', requireAdmin, async (req, res) => {
 });
 
 // closed_dates is the whole list of closed date ranges, [{ from, to }],
-// replacing the saved one.
+// replacing the saved one. suggestions is the "Forgot something?" step's
+// { together, categories }, also replaced whole.
 router.patch('/settings', requireAdmin, async (req, res) => {
   const { timezone, closed_days } = req.body || {};
   let closedDates = req.body && req.body.closed_dates;
-  if (timezone === undefined && closed_days === undefined && closedDates === undefined)
+  let suggestions = req.body && req.body.suggestions;
+  if (timezone === undefined && closed_days === undefined && closedDates === undefined && suggestions === undefined)
     return res.status(400).json({ error: 'No valid fields to update' });
   if (timezone !== undefined && !US_TIMEZONES.some((tz) => tz.id === timezone)) return res.status(400).json({ error: 'Unsupported time zone' });
   if (closed_days !== undefined) {
@@ -3169,10 +3289,14 @@ router.patch('/settings', requireAdmin, async (req, res) => {
   if (closedDates !== undefined) {
     try { closedDates = normalizeClosedDates(closedDates); } catch (err) { return res.status(400).json({ error: err.message }); }
   }
+  if (suggestions !== undefined) {
+    try { suggestions = normalizeSuggestions(suggestions); } catch (err) { return res.status(400).json({ error: err.message }); }
+  }
   try {
     if (timezone !== undefined) await setSetting('timezone', timezone);
     if (closed_days !== undefined) await setSetting('closed_days', [...new Set(closed_days)].sort().join(','));
     if (closedDates !== undefined) await setSetting('closed_dates', JSON.stringify(closedDates));
+    if (suggestions !== undefined) await setSetting('suggestions', JSON.stringify(suggestions));
     res.json({ settings: await getSettings() });
   } catch (err) {
     res.status(500).json({ error: err.message });

@@ -82,6 +82,17 @@ router.get('/', async (req, res) => {
     const ORDER_ID  = ${JSON.stringify(order_id)};
     const ITEM_NAME = ${JSON.stringify(itemLabel)};
     const DEVICE_ID = ${JSON.stringify(order?.device_id ?? null)};
+    // This checkout is over, so the buy page's "Forgot something?" step can
+    // show again for this tab's next purchase, and won't count that
+    // purchase's items as added from this one's suggestions.
+    try { if (DEVICE_ID) sessionStorage.removeItem('onigiri_suggested_' + DEVICE_ID); } catch (e) { /* storage unavailable */ }
+    // This order is paid, so the buy page mustn't treat it as a checkout the
+    // customer backed out of: going back to it before Square's payment
+    // notice arrives would otherwise cancel it, and the payment be refunded.
+    try {
+      const PENDING_KEY = 'onigiri_checkout_pending_' + DEVICE_ID;
+      if (DEVICE_ID && sessionStorage.getItem(PENDING_KEY) === ORDER_ID) sessionStorage.removeItem(PENDING_KEY);
+    } catch (e) { /* storage unavailable */ }
     const statusEl  = document.getElementById('status');
     let done = false;
     let currentStatus = 'pending';

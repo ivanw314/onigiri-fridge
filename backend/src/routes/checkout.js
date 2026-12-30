@@ -11,9 +11,24 @@ const router = Router();
 
 const MAX_CART_LINES = 50;
 
+// The buy page's "Forgot something?" report, { added: [{ item_id }] } once
+// the customer has seen that step, as the order's lines it covers:
+// [{ item_name, quantity }], empty when they added nothing. null when the
+// step wasn't shown. Names and quantities come from the order itself, so
+// the page can't put anything in the history that isn't in the cart.
+function suggestedLines(report, lines) {
+  if (!report || !Array.isArray(report.added)) return null;
+  const ids = new Set(report.added.map((a) => a && a.item_id));
+  return lines
+    .filter(({ item }) => ids.has(item.id))
+    .map(({ item, quantity }) => ({ item_name: item.name, quantity }));
+}
+
 // POST /api/checkout
-// Body: { device_id, test, items: [{ item_id, quantity }, ...] }
+// Body: { device_id, test, items: [{ item_id, quantity }, ...], suggestions }
 // test: whether the buy page showed the fridge in test mode.
+// suggestions: optional, which "Forgot something?" items made it into the
+// cart (see suggestedLines). Only recorded in the order's history.
 // Creates an internal order covering every distinct item in the cart,
 // creates a single Square Quick Pay link for the whole cart, and returns
 // the checkout URL for the browser to redirect to.
@@ -113,9 +128,14 @@ router.post('/', async (req, res) => {
 
     // Attach the Square order ID so the webhook handler can match it back
     await updateOrder(order.id, { square_order_id });
+    const suggested = suggestedLines(req.body.suggestions, resolvedLines);
+    const detail = {
+      ...(order.sandbox && { sandbox: true }),
+      ...(suggested && { suggested }),
+    };
     await logActivity({
       order_id: order.id, device_id, source: 'customer', event: 'checkout_started',
-      detail: order.sandbox ? { sandbox: true } : null,
+      detail: Object.keys(detail).length ? detail : null,
     });
 
     return res.json({ checkout_url, order_id: order.id });
