@@ -5,6 +5,7 @@ const zlib = require('zlib');
 const { pool } = require('./db');
 const { getSettings, setSetting, openDaySql } = require('./settingsStore');
 const { salesScope, firstSaleDay } = require('./orderStore');
+const { permutationP } = require('./stats');
 
 // Weather from the US National Weather Service (api.weather.gov): free for
 // any use, no API key. It only keeps a week of station observations, so each
@@ -235,7 +236,8 @@ const ORDERS_THAT_DAY = (day, n) => `(SELECT COUNT(*) FROM orders o
 // side(d) is 'a', 'b' or null (left out, e.g. no temperature recorded) and
 // value(d) what's compared. An 'a' day counts only when its weekday has at
 // least MIN_SAME_WEEKDAY 'b' days. actual / expected - 1 is the difference;
-// base_days is how many 'b' days the expected figure comes from.
+// base_days is how many 'b' days the expected figure comes from, and p how
+// likely a difference that big is to be chance (see sameWeekdayP).
 function sameWeekday(days, side, value) {
   const base = {};
   for (const d of days) {
@@ -255,12 +257,39 @@ function sameWeekday(days, side, value) {
     used.add(d.dow);
   }
   for (const dow of used) out.base_days += base[dow].days;
+  out.p = out.days ? sameWeekdayP(days, side, value, (dow) => base[dow] && base[dow].days >= MIN_SAME_WEEKDAY) : null;
   return out;
+}
+
+// p-value for sameWeekday's actual - expected: which days are 'a' and which
+// 'b' is shuffled within each weekday that counts (see stats.js), so the
+// count of each on every weekday stays the same.
+function sameWeekdayP(days, side, value, counts) {
+  const labels = days.map(side);
+  const values = days.map(value);
+  const dows   = days.map((d) => d.dow);
+  const strata = days.map((d, i) => (labels[i] !== null && counts(d.dow) ? d.dow : null));
+  const stat = (ls) => {
+    const total = new Array(8).fill(0);
+    const n     = new Array(8).fill(0);
+    for (let i = 0; i < ls.length; i++) {
+      if (strata[i] !== null && ls[i] === 'b') { total[dows[i]] += values[i]; n[dows[i]]++; }
+    }
+    let diff = 0;
+    let any  = false;
+    for (let i = 0; i < ls.length; i++) {
+      if (strata[i] !== null && ls[i] === 'a') { diff += values[i] - total[dows[i]] / n[dows[i]]; any = true; }
+    }
+    return any ? diff : null;
+  };
+  return permutationP(labels, strata, stat);
 }
 
 // Orders in each band of daily high against what's usual for the weekday:
 // each day's expected orders are the average of the other days on its
-// weekday (at least MIN_SAME_WEEKDAY of them).
+// weekday (at least MIN_SAME_WEEKDAY of them). p: how likely the band's
+// difference is to be chance, with days shuffled between bands within each
+// weekday (see stats.js).
 function tempBands(days) {
   const byDow = {};
   for (const d of days) {
@@ -269,14 +298,29 @@ function tempBands(days) {
     w.orders += d.orders;
   }
   const bands = TEMP_BANDS.map(([from, to]) => ({ from, to, days: 0, orders: 0, expected: 0 }));
+  // Each counted day's band, weekday and orders over what was expected.
+  const labels = [];
+  const strata = [];
+  const over   = [];
   for (const d of days) {
     const w = byDow[d.dow];
     if (d.temp_max_f === null || w.days - 1 < MIN_SAME_WEEKDAY) continue;
-    const b = bands.find((x) => (x.from === null || d.temp_max_f >= x.from) && (x.to === null || d.temp_max_f < x.to));
-    b.days++;
-    b.orders   += d.orders;
-    b.expected += (w.orders - d.orders) / (w.days - 1);
+    const k = bands.findIndex((x) => (x.from === null || d.temp_max_f >= x.from) && (x.to === null || d.temp_max_f < x.to));
+    const expected = (w.orders - d.orders) / (w.days - 1);
+    bands[k].days++;
+    bands[k].orders   += d.orders;
+    bands[k].expected += expected;
+    labels.push(k);
+    strata.push(d.dow);
+    over.push(d.orders - expected);
   }
+  bands.forEach((b, k) => {
+    b.p = b.days ? permutationP(labels, strata, (ls) => {
+      let sum = 0;
+      for (let i = 0; i < ls.length; i++) if (ls[i] === k) sum += over[i];
+      return sum;
+    }) : null;
+  });
   return bands;
 }
 

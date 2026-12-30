@@ -3,6 +3,7 @@ const { v4: uuidv4 } = require('uuid');
 const { pool, isUuid } = require('./db');
 const { logActivity } = require('./activityLog');
 const { openDaySql } = require('./settingsStore');
+const { permutationP, meanDifference } = require('./stats');
 
 // SSE response objects — ephemeral by nature, stays in-memory
 const sseClients = new Map(); // order_id → Set<res>
@@ -505,9 +506,6 @@ async function getOrderStats(timezone, device_id = null) {
   };
 }
 
-// Analysis for the admin Insights tab over the last `days` store-local days
-// (including today), or all history when days is null. Like getOrderStats,
-// only completed orders count as sales and revenue is pre-tax.
 // The window Insights' sell-outs cover, in days back from today.
 const SELLOUT_DAYS = 30;
 
@@ -527,25 +525,77 @@ function calendarDaysFor(openDays, today, closed) {
   return days + left;   // far enough out that the exact figure doesn't matter
 }
 
+// 'YYYY-MM-DD' moved by n days.
+function addDays(day, n) {
+  const d = new Date(`${day}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+}
+
+// Days from one 'YYYY-MM-DD' to another, both included.
+function daysBetween(from, to) {
+  return Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86400000) + 1;
+}
+
+// p-values for the change from the previous stretch to the range (see
+// stats.js). Per open day for revenue, orders and items: days are shuffled
+// between the two stretches within each weekday. Per order for the average
+// order and items per order. Today's part-day, and the part-day it's held
+// against, are left out of the daily test: either would look like a slow day.
+function changeP(dailyRows, orderRows, partDays) {
+  const days    = dailyRows.filter((r) => !partDays.includes(r.day));
+  const dLabels = days.map((r) => (r.current ? 'a' : 'b'));
+  const dStrata = days.map((r) => r.dow);
+  const perDay  = (key) => permutationP(dLabels, dStrata, meanDifference(days.map((r) => Number(r[key]))));
+  const oLabels = orderRows.map((r) => (r.current ? 'a' : 'b'));
+  const oStrata = orderRows.map(() => 0);
+  const perOrder = (key) => permutationP(oLabels, oStrata, meanDifference(orderRows.map((r) => Number(r[key]))));
+  return {
+    revenue:         perDay('revenue_cents'),
+    orders:          perDay('orders'),
+    items:           perDay('items'),
+    avg_order:       perOrder('revenue_cents'),
+    items_per_order: perOrder('items'),
+  };
+}
+
+// Analysis for the admin Insights tab over a range of store-local days.
+// Like getOrderStats, only completed orders count as sales and revenue is
+// pre-tax.
+// range: { from, to, today }, 'YYYY-MM-DD' in the store's time zone, both
+//   ends included; from null for all history. A range that ends today runs
+//   to now.
 // closed: the days the fridge isn't in use, as settingsStore's closures()
-// gives them (closed weekdays and closed dates). They aren't counted as days
-// in any average, though a sale made on one still counts in the totals.
+//   gives them (closed weekdays and closed dates). They aren't counted as
+//   days in any average, though a sale made on one still counts in the totals.
 // device_id: one fridge's figures, or null for every fridge.
-async function getInsights(timezone, days, closed = { days: [], dates: [] }, device_id = null) {
-  // Every range query takes the time zone and days, with days NULL meaning no
-  // lower bound, so the all-time case runs the same SQL. Test orders never
-  // count, and the device id goes last in every query's parameters (see
-  // salesScope).
+async function getInsights(timezone, range, closed = { days: [], dates: [] }, device_id = null) {
+  const { from, to, today: todayDate } = range;
+  // The range's queries take the time zone, from (NULL: no lower bound, so
+  // the all-time case runs the same SQL), the device id and to. Test orders
+  // never count, and the device id is $3 (see salesScope).
   const today   = `date_trunc('day', NOW() AT TIME ZONE $1)`;
-  const params  = [timezone, days, device_id];
-  const start   = `${today} - INTERVAL '1 day' * ($2::int - 1)`;
-  const inRange = `AND ($2::int IS NULL OR o.created_at >= (${start}) AT TIME ZONE $1)`;
+  const params  = [timezone, from, device_id, to];
+  const start   = `$2::date::timestamp`;
+  const inRange = `AND ($2::date IS NULL OR o.created_at >= ${start} AT TIME ZONE $1)
+                   AND o.created_at < ($4::date + 1)::timestamp AT TIME ZONE $1`;
   const sales   = `FROM orders o JOIN order_items oi ON oi.order_id = o.id
                    WHERE o.status = 'complete' AND ${salesScope('o', 3)} ${inRange}`;
+  // The sell-out queries' own window: $2 days back from today.
+  const recentStart = `${today} - INTERVAL '1 day' * ($2::int - 1)`;
+
+  // The stretch just before the range, as long as it, to compare against.
+  // When the range ends today it's cut off at the same time of day, so a
+  // part-day isn't held against a whole one. Not for all time.
+  const length   = from === null ? null : daysBetween(from, to);
+  const endsToday = to === todayDate;
+  const prevEnd  = `CASE WHEN $6::bool THEN NOW() - INTERVAL '1 day' * $5::int
+                         ELSE $2::date::timestamp AT TIME ZONE $1 END`;
+  const prevParams = [timezone, from, device_id, to, length, endsToday];
 
   const [
     statusQ, totalsQ, hourQ, dowQ, dayCountQ, itemQ, pairQ, forecastQ, windowQ,
-    prevTotalsQ, prevDaysQ, selloutQ, trackedQ,
+    prevDaysQ, dailyQ, orderQ, firstQ, selloutQ, trackedQ,
   ] = await Promise.all([
     // timed_out covers both checkouts that were never paid (abandoned) and
     // paid orders auto-refunded after an unlock timeout; the payment id is
@@ -582,11 +632,11 @@ async function getInsights(timezone, days, closed = { days: [], dates: [] }, dev
     pool.query(
       `SELECT EXTRACT(ISODOW FROM d)::int AS dow, COUNT(*) AS days
        FROM ${firstSaleDay(5)} f,
-            generate_series(CASE WHEN $2::int IS NULL THEN f.first_day ELSE GREATEST(${start}, f.first_day) END,
-                            ${today}, INTERVAL '1 day') AS d
+            generate_series(CASE WHEN $2::date IS NULL THEN f.first_day ELSE GREATEST(${start}, f.first_day) END,
+                            $6::date::timestamp, INTERVAL '1 day') AS d
        WHERE ${openDaySql('d', 3)}
        GROUP BY 1`,
-      [timezone, days, closed.days, closed.dates, device_id]
+      [timezone, from, closed.days, closed.dates, device_id, to]
     ),
     pool.query(
       `SELECT oi.item_name, SUM(oi.quantity) AS quantity,
@@ -623,38 +673,68 @@ async function getInsights(timezone, days, closed = { days: [], dates: [] }, dev
        ORDER BY i.name`,
       [timezone, device_id]
     ),
-    // That window's length, how many of its days were open, and today's
-    // date for turning open days of stock back into calendar days.
+    // That window's length and how many of its days were open.
     pool.query(
       `SELECT COUNT(*) AS days,
-              COUNT(*) FILTER (WHERE ${openDaySql('d', 2)}) AS open_days,
-              to_char(${today}, 'YYYY-MM-DD') AS today
+              COUNT(*) FILTER (WHERE ${openDaySql('d', 2)}) AS open_days
        FROM ${firstSaleDay(4)} f,
             generate_series(GREATEST(${today} - INTERVAL '13 days', f.first_day), ${today}, INTERVAL '1 day') AS d`,
       [timezone, closed.days, closed.dates, device_id]
     ),
-    // The same number of days just before the range, cut off at the same
-    // time of day, to compare against. Not for all time.
-    days === null ? null : pool.query(
-      `SELECT COUNT(DISTINCT o.id) AS orders,
-              COALESCE(SUM(oi.quantity), 0) AS items,
-              COALESCE(SUM(oi.quantity * oi.unit_price_cents), 0) AS revenue_cents
-       FROM orders o JOIN order_items oi ON oi.order_id = o.id
-       WHERE o.status = 'complete' AND ${salesScope('o', 3)}
-         AND o.created_at >= (${start} - INTERVAL '1 day' * $2::int) AT TIME ZONE $1
-         AND o.created_at <  NOW() - INTERVAL '1 day' * $2::int`,
-      params
-    ),
-    // Its open days, and whether sales had started by then. A comparison
-    // against a stretch from before launch would mean nothing.
-    days === null ? null : pool.query(
+    // The previous stretch's open days, and whether sales had started by
+    // then. A comparison against a stretch from before launch would mean
+    // nothing.
+    from === null ? null : pool.query(
       `SELECT COUNT(*) FILTER (WHERE ${openDaySql('d', 3)}) AS open_days,
               MIN(f.first_day) <= MIN(d) AS covered
        FROM ${firstSaleDay(5)} f,
-            generate_series(${start} - INTERVAL '1 day' * $2::int, ${today} - INTERVAL '1 day' * $2::int,
-                            INTERVAL '1 day') AS d`,
-      [timezone, days, closed.days, closed.dates, device_id]
+            generate_series(($2::date - $6::int)::timestamp, ($2::date - 1)::timestamp, INTERVAL '1 day') AS d`,
+      [timezone, from, closed.days, closed.dates, device_id, length]
     ),
+    // Each open day of both stretches, for testing the change per day.
+    // current: in the range rather than the stretch before it.
+    // Sales are totalled per day first, then matched to the days.
+    from === null ? null : pool.query(
+      `WITH per_day AS (
+         SELECT date_trunc('day', o.created_at AT TIME ZONE $1) AS sale_day,
+                COUNT(DISTINCT o.id) AS orders,
+                SUM(oi.quantity) AS items,
+                SUM(oi.quantity * oi.unit_price_cents) AS revenue_cents
+         FROM orders o JOIN order_items oi ON oi.order_id = o.id
+         WHERE o.status = 'complete' AND ${salesScope('o', 5)}
+           AND o.created_at >= ($2::date - $6::int)::timestamp AT TIME ZONE $1
+           AND o.created_at <  ($7::date + 1)::timestamp AT TIME ZONE $1
+           AND (o.created_at >= $2::date::timestamp AT TIME ZONE $1
+                OR o.created_at < CASE WHEN $8::bool THEN NOW() - INTERVAL '1 day' * $6::int
+                                       ELSE $2::date::timestamp AT TIME ZONE $1 END)
+         GROUP BY 1
+       )
+       SELECT to_char(d, 'YYYY-MM-DD') AS day, EXTRACT(ISODOW FROM d)::int AS dow, d >= $2::date AS current,
+              COALESCE(p.orders, 0) AS orders,
+              COALESCE(p.items, 0) AS items,
+              COALESCE(p.revenue_cents, 0) AS revenue_cents
+       FROM ${firstSaleDay(5)} f,
+            generate_series(($2::date - $6::int)::timestamp, $7::date::timestamp, INTERVAL '1 day') AS d
+       LEFT JOIN per_day p ON p.sale_day = d
+       WHERE ${openDaySql('d', 3)} AND d >= f.first_day
+       ORDER BY d`,
+      [timezone, from, closed.days, closed.dates, device_id, length, to, endsToday]
+    ),
+    // Every order in both stretches, for the previous stretch's totals and
+    // for testing the change per order.
+    from === null ? null : pool.query(
+      `SELECT o.created_at >= ${start} AT TIME ZONE $1 AS current,
+              SUM(oi.quantity) AS items, SUM(oi.quantity * oi.unit_price_cents) AS revenue_cents
+       FROM orders o JOIN order_items oi ON oi.order_id = o.id
+       WHERE o.status = 'complete' AND ${salesScope('o', 3)}
+         AND o.created_at >= ($2::date - $5::int)::timestamp AT TIME ZONE $1
+         AND o.created_at <  ($4::date + 1)::timestamp AT TIME ZONE $1
+         AND (o.created_at >= ${start} AT TIME ZONE $1 OR o.created_at < ${prevEnd})
+       GROUP BY o.id`,
+      prevParams
+    ),
+    // The store-local day of the first sale, for saying where all time starts.
+    pool.query(`SELECT to_char(f.first_day, 'YYYY-MM-DD') AS day FROM ${firstSaleDay(2)} f`, [timezone, device_id]),
     // Each open day of the last SELLOUT_DAYS an item sold out, or spent
     // entirely sold out (a sell-out that carried over from an earlier day
     // without a restock before it started), and its median sell-out time.
@@ -667,7 +747,7 @@ async function getInsights(timezone, days, closed = { days: [], dates: [] }, dev
          FROM sellouts s,
               generate_series(date_trunc('day', s.started_at AT TIME ZONE $1),
                               date_trunc('day', COALESCE(s.ended_at, NOW()) AT TIME ZONE $1), INTERVAL '1 day') AS d
-         WHERE ($2::int IS NULL OR d >= ${start})
+         WHERE ($2::int IS NULL OR d >= ${recentStart})
            AND ${openDaySql('d', 3)}
            AND (d = date_trunc('day', s.started_at AT TIME ZONE $1)
                 OR COALESCE(s.ended_at, NOW()) AT TIME ZONE $1 >= LEAST(d + INTERVAL '1 day', NOW() AT TIME ZONE $1))
@@ -687,11 +767,11 @@ async function getInsights(timezone, days, closed = { days: [], dates: [] }, dev
     pool.query(
       `SELECT COUNT(*) FILTER (WHERE ${openDaySql('d', 3)}) AS open_days,
               to_char(MIN(t.since_day), 'YYYY-MM-DD') AS since,
-              MIN(t.since_day) > COALESCE(${start}, MIN(f.first_day)) AS partial
+              MIN(t.since_day) > COALESCE(${recentStart}, MIN(f.first_day)) AS partial
        FROM (SELECT date_trunc('day', value::timestamptz AT TIME ZONE $1) AS since_day
              FROM settings WHERE key = 'sellouts_since') t,
             ${firstSaleDay(5)} f,
-            generate_series(GREATEST(t.since_day, f.first_day, ${start}), ${today}, INTERVAL '1 day') AS d`,
+            generate_series(GREATEST(t.since_day, f.first_day, ${recentStart}), ${today}, INTERVAL '1 day') AS d`,
       [timezone, SELLOUT_DAYS, closed.days, closed.dates, device_id]
     ),
   ]);
@@ -717,11 +797,31 @@ async function getInsights(timezone, days, closed = { days: [], dates: [] }, dev
 
   const windowDays = n(windowQ.rows[0].days) || 14;
   const openDays   = n(windowQ.rows[0].open_days);
-  const todayDate  = windowQ.rows[0].today;
   const tracked    = trackedQ.rows[0];
 
+  // The previous stretch, when sales go back far enough to have one.
+  let previous = null;
+  if (prevDaysQ && prevDaysQ.rows[0].covered) {
+    const before = orderQ.rows.filter((r) => !r.current);
+    previous = {
+      from:          addDays(from, -length),
+      to:            addDays(from, -1),
+      orders:        before.length,
+      items:         before.reduce((sum, r) => sum + n(r.items), 0),
+      revenue_cents: before.reduce((sum, r) => sum + n(r.revenue_cents), 0),
+      open_days:     n(prevDaysQ.rows[0].open_days),
+      p:             changeP(dailyQ.rows, orderQ.rows, endsToday ? [to, addDays(from, -1)] : []),
+    };
+  }
+
   return {
-    range: { days, days_counted: daysCounted, closed_days: closed.days, closed_dates: closed.dates },
+    // days: how many calendar days the range covers (null for all time);
+    // from is the first sale for all time. days_counted: its open days from
+    // the first sale on.
+    range: {
+      from: from === null ? firstQ.rows[0].day : from, to, days: length, all_time: from === null,
+      first_sale: firstQ.rows[0].day, days_counted: daysCounted, closed_days: closed.days, closed_dates: closed.dates,
+    },
     summary: {
       orders,
       items,
@@ -732,14 +832,11 @@ async function getInsights(timezone, days, closed = { days: [], dates: [] }, dev
       refund_rate:     orders + refunded ? refunded / (orders + refunded) : 0,
       abandoned:       n(statusQ.rows[0].abandoned),
     },
-    // The same totals for the stretch before the range, or null when there's
-    // nothing to compare (all time, or sales hadn't started yet).
-    previous: prevDaysQ && prevDaysQ.rows[0].covered ? {
-      orders:        n(prevTotalsQ.rows[0].orders),
-      items:         n(prevTotalsQ.rows[0].items),
-      revenue_cents: n(prevTotalsQ.rows[0].revenue_cents),
-      open_days:     n(prevDaysQ.rows[0].open_days),
-    } : null,
+    // The same totals for the stretch before the range, as long as it and
+    // cut off at the same time of day, or null when there's nothing to
+    // compare (all time, or sales hadn't started yet). p: how likely each
+    // change could be chance (see changeP), null where it can't be tested.
+    previous,
     byHour,
     byWeekday,
     topItems: itemQ.rows.map((r) => ({

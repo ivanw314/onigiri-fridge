@@ -17,6 +17,7 @@ const { createRefund, sandboxConfigured, sandboxWebhookUrl } = require('../squar
 const { getDevice, isTestOn, setTestMode, TEST_MODE_MINUTES, getPause, setPaused, PAUSE_NOTE_MAX } = require('../deviceStore');
 const { US_TIMEZONES, getSettings, setSetting, normalizeClosedDates, closures, normalizeSuggestions } = require('../settingsStore');
 const { setLocation, getWeatherInsights } = require('../weather');
+const { SIGNIFICANT } = require('../stats');
 const {
   MAX_BYTES: FIRMWARE_MAX_BYTES, LINK_MINUTES: FIRMWARE_LINK_MINUTES,
   inspectFirmware, saveFirmware, getCurrentFirmware, firmwarePath, firmwareToken, redactFirmwareUrl,
@@ -224,7 +225,13 @@ router.get('/', (req, res) => {
     #deviceTab[data-view="fridge"]    [data-view]:not([data-view="fridge"]),
     #deviceTab[data-view="store"]     [data-view]:not([data-view="store"]),
     #deviceTab[data-view="activity"]  [data-view]:not([data-view="activity"]) { display: none; }
-    #rangeChips { margin-bottom: 0; }
+    .range-bar { display: flex; flex-direction: column; gap: 0.5rem; }
+    .range-bar .chips { margin-bottom: 0; }
+    .range-bar input { margin-bottom: 0; }
+    .range-label { font-size: 0.85rem; font-weight: 600; color: #555; }
+    .range-bar .msg { margin: 0; }
+    .range-bar .msg:empty, .range-label:empty { display: none; }
+    .sig { margin-left: 1px; }
     .tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1.1rem 0.75rem; }
     .tile-num { font-size: 1.2rem; font-weight: 700; line-height: 1.1; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
     .tile-delta { font-size: 0.72rem; font-weight: 600; color: #999; margin-top: 0.2rem; font-variant-numeric: tabular-nums; }
@@ -542,11 +549,26 @@ router.get('/', (req, res) => {
         <button data-show="weather" aria-pressed="false">Weather</button>
       </div>
 
-      <!-- Sales: everything here follows the range buttons. -->
-      <div class="chips" id="rangeChips" data-view="sales" role="group" aria-label="Time range">
-        <button class="chip" data-range="7" aria-pressed="false">7 days</button>
-        <button class="chip" data-range="30" aria-pressed="false">30 days</button>
-        <button class="chip" data-range="all" aria-pressed="false">All time</button>
+      <!-- Sales: everything here follows the range picked here. -->
+      <div class="range-bar" data-view="sales">
+        <div class="chips" id="rangeChips" role="group" aria-label="Time range">
+          <button class="chip" data-range="7" aria-pressed="false">7 days</button>
+          <button class="chip" data-range="30" aria-pressed="false">30 days</button>
+          <button class="chip" data-range="all" aria-pressed="false">All time</button>
+          <button class="chip" data-range="custom" aria-pressed="false">Custom</button>
+        </div>
+        <div class="two-col" id="rangeCustom" hidden>
+          <div>
+            <label class="field-label" for="rangeFrom">From</label>
+            <input type="date" id="rangeFrom">
+          </div>
+          <div>
+            <label class="field-label" for="rangeTo">To</label>
+            <input type="date" id="rangeTo">
+          </div>
+        </div>
+        <p class="range-label" id="rangeLabel"></p>
+        <p class="msg" id="rangeMsg"></p>
       </div>
 
       <div class="card" data-view="sales">
@@ -619,6 +641,7 @@ router.get('/', (req, res) => {
           <h3 class="item-group-heading chart-heading">By item</h3>
           <div id="wxItems"></div>
         </div>
+        <p class="hint" id="wxSigNote" style="margin:1rem 0 0" hidden>* means p &lt; 0.05.</p>
       </div>
     </section>
 
@@ -1280,15 +1303,34 @@ router.get('/', (req, res) => {
 
   // ── Insights ────────────────────────────────────────────────────────────────
 
-  var RANGES       = ['7', '30', 'all'];
+  var RANGES       = ['7', '30', 'all', 'custom'];
+  var SIGNIFICANT  = ${SIGNIFICANT};   // a p-value under this gets a * (see stats.js)
   var DOW_SHORT    = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
   var DOW_PLURAL   = ['Mondays', 'Tuesdays', 'Wednesdays', 'Thursdays', 'Fridays', 'Saturdays', 'Sundays'];
   var hourChart    = barChart(document.getElementById('hourChart'), document.getElementById('hourReadout'));
   var dowChart     = barChart(document.getElementById('dowChart'), document.getElementById('dowReadout'));
   var insightsReq  = 0;
+  var rangeFrom    = document.getElementById('rangeFrom');
+  var rangeTo      = document.getElementById('rangeTo');
+  var rangeMsg     = document.getElementById('rangeMsg');
+  // '7', '30', 'all' or 'custom', which uses custom's dates ('YYYY-MM-DD';
+  // to '' runs to today). Remembered between visits.
   var insightsRange = '30';
-  try { insightsRange = localStorage.getItem('insightsRange') || '30'; } catch (e) {}
-  if (RANGES.indexOf(insightsRange) === -1) insightsRange = '30';
+  var custom       = { from: '', to: '' };
+  var shownRange   = null;   // the range on screen, from the last load
+  try {
+    insightsRange = localStorage.getItem('insightsRange') || '30';
+    custom = { from: localStorage.getItem('insightsFrom') || '', to: localStorage.getItem('insightsTo') || '' };
+  } catch (e) {}
+  if (RANGES.indexOf(insightsRange) === -1 || (insightsRange === 'custom' && !custom.from)) insightsRange = '30';
+
+  function saveRange() {
+    try {
+      localStorage.setItem('insightsRange', insightsRange);
+      localStorage.setItem('insightsFrom', custom.from);
+      localStorage.setItem('insightsTo', custom.to);
+    } catch (err) {}
+  }
 
   function markRange() {
     document.querySelectorAll('#rangeChips .chip').forEach(function(c) {
@@ -1296,6 +1338,18 @@ router.get('/', (req, res) => {
       c.classList.toggle('active', on);
       c.setAttribute('aria-pressed', on ? 'true' : 'false');
     });
+    document.getElementById('rangeCustom').hidden = insightsRange !== 'custom';
+    rangeFrom.value = custom.from;
+    rangeTo.value   = custom.to;
+    limitRangeInputs();
+  }
+
+  // Neither date can be after today, and to can't be before from.
+  function limitRangeInputs() {
+    var today = storeToday();
+    rangeFrom.max = rangeTo.value && rangeTo.value < today ? rangeTo.value : today;
+    rangeTo.min   = rangeFrom.value;
+    rangeTo.max   = today;
   }
   markRange();
 
@@ -1303,23 +1357,47 @@ router.get('/', (req, res) => {
     var chip = e.target.closest('.chip');
     if (!chip) return;
     insightsRange = chip.getAttribute('data-range');
-    try { localStorage.setItem('insightsRange', insightsRange); } catch (err) {}
+    // Custom starts from the range on screen the first time.
+    if (insightsRange === 'custom' && !custom.from && shownRange && shownRange.from) {
+      custom = { from: shownRange.from, to: shownRange.to };
+    }
+    saveRange();
     markRange();
     refreshInsights();
   });
+
+  function customChanged() {
+    limitRangeInputs();
+    if (!rangeFrom.value) return;   // still picking
+    if (rangeTo.value && rangeTo.value < rangeFrom.value) {
+      flashMsg(rangeMsg, 'msg err', 'The range can’t end before it starts.', 5000);
+      return;
+    }
+    if (rangeFrom.value === custom.from && rangeTo.value === custom.to) return;
+    custom = { from: rangeFrom.value, to: rangeTo.value };
+    saveRange();
+    refreshInsights();
+  }
+  rangeFrom.addEventListener('change', customChanged);
+  rangeTo.addEventListener('change', customChanged);
 
   // Sales / Stock / Weather. One request fills all three, so switching is
   // instant. Remembered, like the range.
   viewSwitch('insightsTab', 'insightsViews', 'insightsView');
 
   function refreshInsights() {
-    var req = ++insightsReq;
-    api('GET', '/admin/insights?range=' + insightsRange).then(function(ins) {
+    var req   = ++insightsReq;
+    var query = insightsRange !== 'custom' ? 'range=' + insightsRange
+      : 'from=' + encodeURIComponent(custom.from) + (custom.to ? '&to=' + encodeURIComponent(custom.to) : '');
+    api('GET', '/admin/insights?' + query).then(function(ins) {
       if (req !== insightsReq) return;
+      shownRange = ins.range;
+      if (rangeMsg.className.indexOf('err') !== -1) flashMsg(rangeMsg, 'msg', '');
       // Closed weekdays and dates. any: whether there are closures at all, so
       // the wording says "open days".
       var closed = { days: ins.range.closed_days, dates: ins.range.closed_dates };
       closed.any = closed.days.length > 0 || closed.dates.length > 0;
+      renderRangeLabel(ins.range);
       renderSummary(ins.summary, ins.previous, ins.range, closed);
       renderHours(ins.byHour, ins.range.days_counted);
       renderWeekdays(ins.byWeekday, closed);
@@ -1328,7 +1406,31 @@ router.get('/', (req, res) => {
       renderWeather(ins.weather, closed);
       renderForecast(ins.forecast);
       renderWeatherStrip(ins.weather, closed);
-    }).catch(function() {});
+    }).catch(function(err) {
+      // A custom range the server won't take (e.g. over 5 years) says why.
+      if (req === insightsReq && err.status === 400) flashMsg(rangeMsg, 'msg err', err.message);
+    });
+  }
+
+  // Which days the Sales view covers: "Dec 23 – 29, 2026 · 7 days".
+  function renderRangeLabel(range) {
+    var el = document.getElementById('rangeLabel');
+    if (!range.from) { el.textContent = 'All time · no sales yet'; return; }
+    var text = closureLabel(range) + ' · ' + (range.all_time ? 'all time' : plural(range.days, 'day'));
+    if (!range.all_time && range.first_sale && range.from < range.first_sale) {
+      text += ' · first sale ' + dayDate(range.first_sale).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+    }
+    el.textContent = text;
+  }
+
+  // A * for a p-value under SIGNIFICANT: a difference unlikely to be chance.
+  // wxStars: whether the weather card has given out any, for its footnote.
+  var wxStars = false;
+  function isSig(p) { return p !== null && p !== undefined && p < SIGNIFICANT; }
+  function sigMark(p) {
+    if (!isSig(p)) return '';
+    wxStars = true;
+    return '*';
   }
 
   function plural(n, word) { return n + ' ' + word + (n === 1 ? '' : 's'); }
@@ -1340,27 +1442,31 @@ router.get('/', (req, res) => {
   // p: the same totals for the stretch just before the range, or null.
   // Revenue, orders and items compare per open day, so a range that happens
   // to hold an extra closed day isn't marked down for it. The per-order
-  // figures compare as they are.
+  // figures compare as they are. A * marks a change unlikely to be chance
+  // (p.p, from the server).
   function renderSummary(s, p, range, closed) {
     var days = range.days_counted;   // open days in the range, from the first sale
+    var anySig = false;
     function perDay(v, d) { return d ? v / d : 0; }
-    function delta(cur, prev) {
+    function delta(cur, prev, pValue) {
       if (!prev) return '';
       var pct = Math.round((cur / prev - 1) * 100);
+      var sig = pct !== 0 && isSig(pValue);
+      if (sig) anySig = true;
       return '<div class="tile-delta' + (pct > 0 ? ' up' : pct < 0 ? ' down' : '') + '">' +
-        (pct > 0 ? '▲ ' : pct < 0 ? '▼ ' : '') + Math.abs(pct) + '%</div>';
+        (pct > 0 ? '▲ ' : pct < 0 ? '▼ ' : '') + Math.abs(pct) + '%' + (sig ? '<span class="sig">*</span>' : '') + '</div>';
     }
     function tile(value, label, change) {
       return '<div class="tile"><div class="tile-num">' + value + '</div><div class="stat-label">' + label + '</div>' + (change || '') + '</div>';
     }
     document.getElementById('insSummary').innerHTML =
-      tile(money(s.revenue_cents), 'Revenue', p && delta(perDay(s.revenue_cents, days), perDay(p.revenue_cents, p.open_days))) +
-      tile(s.orders, 'Orders', p && delta(perDay(s.orders, days), perDay(p.orders, p.open_days))) +
-      tile(s.items, 'Items sold', p && delta(perDay(s.items, days), perDay(p.items, p.open_days))) +
+      tile(money(s.revenue_cents), 'Revenue', p && delta(perDay(s.revenue_cents, days), perDay(p.revenue_cents, p.open_days), p.p.revenue)) +
+      tile(s.orders, 'Orders', p && delta(perDay(s.orders, days), perDay(p.orders, p.open_days), p.p.orders)) +
+      tile(s.items, 'Items sold', p && delta(perDay(s.items, days), perDay(p.items, p.open_days), p.p.items)) +
       tile(s.orders ? money(s.avg_order_cents) : '—', 'Avg order',
-        p && s.orders && p.orders && delta(s.avg_order_cents, p.revenue_cents / p.orders)) +
+        p && s.orders && p.orders && delta(s.avg_order_cents, p.revenue_cents / p.orders, p.p.avg_order)) +
       tile(s.orders ? s.items_per_order.toFixed(1) : '—', 'Items / order',
-        p && s.orders && p.orders && delta(s.items_per_order, p.items / p.orders)) +
+        p && s.orders && p.orders && delta(s.items_per_order, p.items / p.orders, p.p.items_per_order)) +
       tile(s.orders || s.refunded ? Math.round(s.refund_rate * 100) + '%' : '—', 'Refunded (' + s.refunded + ')');
 
     var notes = [];
@@ -1368,8 +1474,12 @@ router.get('/', (req, res) => {
       notes.push('Averages ' + money(s.revenue_cents / days) + ' and ' + (s.orders / days).toFixed(1) + ' orders a day across ' +
         plural(days, closed.any ? 'open day' : 'day') + '.');
     }
-    if (p) notes.push('Arrows compare with the previous ' + plural(range.days, 'day') + (closed.any ? ', per open day' : '') + '.');
-    else if (range.days) notes.push('A comparison with the previous ' + plural(range.days, 'day') + ' shows once sales go back that far.');
+    var before = range.days === 1 ? 'the day before' : 'the ' + range.days + ' days before';
+    if (p) {
+      notes.push('Arrows compare with ' + closureLabel(p) + ', ' + before + (closed.any ? ', per open day' : '') + '.');
+      if (anySig) notes.push('* means p &lt; 0.05.');
+    }
+    else if (range.days) notes.push('A comparison with ' + before + ' shows once sales go back that far.');
     if (s.abandoned) notes.push(plural(s.abandoned, 'checkout') + ' started but never paid.');
     document.getElementById('insNotes').innerHTML = notes.map(function(t) { return '<p class="hint">' + t + '</p>'; }).join('');
   }
@@ -1631,6 +1741,7 @@ router.get('/', (req, res) => {
   // Orders on rainy days against dry days of the same weekday (-0.3 = 30%
   // fewer), once there's enough to say.
   var rainEffect   = null;
+  var rainSig      = false;   // and whether that's unlikely to be chance
 
   function wxIcon(short) {
     var s = short.toLowerCase();
@@ -1652,18 +1763,20 @@ router.get('/', (req, res) => {
   }
 
   // A change as "+12%" / "−8%", colored, or a dash with nothing to compare.
-  function pctChange(cur, base) {
+  // p: its p-value, for a * when it's unlikely to be chance.
+  function pctChange(cur, base, p) {
     if (!base) return '<span class="chg">—</span>';
     var pct = Math.round((cur / base - 1) * 100);
-    return '<span class="chg' + (pct > 0 ? ' up' : pct < 0 ? ' down' : '') + '">' + (pct > 0 ? '+' : pct < 0 ? '−' : '') + Math.abs(pct) + '%</span>';
+    return '<span class="chg' + (pct > 0 ? ' up' : pct < 0 ? ' down' : '') + '">' + (pct > 0 ? '+' : pct < 0 ? '−' : '') + Math.abs(pct) + '%' +
+      (pct !== 0 ? sigMark(p) : '') + '</span>';
   }
 
-  // "12% fewer orders than <than>", or "about as many orders as <than>"
-  // within 5%.
-  function vs(effect, what, than) {
+  // "12% fewer orders than <than>" (with a * if p says it's unlikely to be
+  // chance), or "about as many orders as <than>" within 5%.
+  function vs(effect, what, than, p) {
     var pct = Math.round(effect * 100);
     return Math.abs(pct) < 5 ? 'about as many ' + what + ' as ' + than
-      : Math.abs(pct) + '% ' + (pct < 0 ? 'fewer ' : 'more ') + what + ' than ' + than;
+      : Math.abs(pct) + '%' + sigMark(p) + ' ' + (pct < 0 ? 'fewer ' : 'more ') + what + ' than ' + than;
   }
 
   // The Store card's line saying where weather comes from.
@@ -1677,6 +1790,7 @@ router.get('/', (req, res) => {
   function renderWeather(w, closed) {
     var set = Boolean(w.location);
     rainEffect = null;
+    rainSig    = false;
     document.getElementById('wxSetupCard').hidden  = set;
     document.getElementById('wxRecentCard').hidden = !set || !w.recent.length;
     document.getElementById('wxStatsCard').hidden  = !set;
@@ -1687,9 +1801,11 @@ router.get('/', (req, res) => {
       : 'Covers the ' + plural(w.rain.dry_days + w.rain.wet_days, closed.any ? 'open day' : 'day') + ' recorded since ' + since + '. ' +
         'Each day is compared with days on the same weekday, so a busy Friday isn’t put down to the weather.';
     renderRecentWeather(w.recent);
+    wxStars = false;
     renderRain(w);
     renderTempBands(w.bands);
     renderWeatherItems(w);
+    document.getElementById('wxSigNote').hidden = !wxStars;
   }
 
   // Takes you to the weather location setting (Device → Store).
@@ -1724,11 +1840,12 @@ router.get('/', (req, res) => {
     }
     if (c.days >= WX_MIN_DAYS && c.expected) {
       rainEffect = c.actual / c.expected - 1;
+      rainSig    = isSig(c.p);
       html = '<ul class="wx-list">' +
           row('🌧️ Rainy days', c.actual / c.days) +
           row('☀️ Dry days', c.expected / c.days) +
         '</ul>' +
-        '<p class="wx-verdict">Rainy days average ' + vs(rainEffect, 'orders', 'dry days of the same weekday') + '.</p>' +
+        '<p class="wx-verdict">Rainy days average ' + vs(rainEffect, 'orders', 'dry days of the same weekday', c.p) + '.</p>' +
         '<p class="wx-sub">From ' + plural(c.days, 'rainy day') + ' and the ' + plural(c.base_days, 'dry day') + ' on the same weekdays.</p>';
     } else {
       html = '<p class="empty">So far ' + plural(r.dry_days, 'dry day') + ' and ' + plural(r.wet_days, 'rainy day') + '. ' +
@@ -1757,13 +1874,13 @@ router.get('/', (req, res) => {
         var g = it[c[0]];
         if (!ready(g)) return;
         var e = g.actual / g.expected - 1;
-        if (Math.abs(e) >= 0.15 && (!top || Math.abs(e) > Math.abs(top.e))) top = { name: it.name, e: e, when: c[1] };
+        if (Math.abs(e) >= 0.15 && (!top || Math.abs(e) > Math.abs(top.e))) top = { name: it.name, e: e, when: c[1], p: g.p };
       });
     });
 
-    function cell(g) { return ready(g) ? pctChange(g.actual, g.expected) : '<span class="chg">—</span>'; }
+    function cell(g) { return ready(g) ? pctChange(g.actual, g.expected, g.p) : '<span class="chg">—</span>'; }
     document.getElementById('wxItems').innerHTML =
-      (top ? '<p class="wx-verdict" style="margin:0 0 0.6rem">' + escapeAttr(top.name) + ' sells ' + Math.round(Math.abs(top.e) * 100) + '% ' +
+      (top ? '<p class="wx-verdict" style="margin:0 0 0.6rem">' + escapeAttr(top.name) + ' sells ' + Math.round(Math.abs(top.e) * 100) + '%' + sigMark(top.p) + ' ' +
         (top.e < 0 ? 'less ' : 'more ') + top.when + '.</p>' : '') +
       '<div class="wx-items head"><span></span><span>Rain</span><span>' + w.warm_from + '°F+</span></div>' +
       rows.map(function(it) {
@@ -1787,15 +1904,15 @@ router.get('/', (req, res) => {
       return {
         value:   ratio[i],
         strong:  i === peak,
-        label:   bandLabel(b),
-        readout: 'H' + bandName(b).slice(1) + ': ' + vs(ratio[i] - 1, 'orders', usual) + ' · ' + plural(b.days, 'day'),
+        label:   bandLabel(b) + (Math.round((ratio[i] - 1) * 100) !== 0 ? sigMark(b.p) : ''),
+        readout: 'H' + bandName(b).slice(1) + ': ' + vs(ratio[i] - 1, 'orders', usual, b.p) + ' · ' + plural(b.days, 'day'),
       };
-    }), 'Busiest with ' + bandName(bands[peak]) + ': ' + vs(ratio[peak] - 1, 'orders', usual));
+    }), 'Busiest with ' + bandName(bands[peak]) + ': ' + vs(ratio[peak] - 1, 'orders', usual, bands[peak].p));
   }
 
   // The next five days on the Weather view, and a line on the restock
   // forecast saying what rain has meant for sales when it's likely on an
-  // open day.
+  // open day (only when that's unlikely to be chance: it's advice).
   function renderWeatherStrip(w, closed) {
     var days = (w.forecast || []).slice(0, 5);
     function shut(d) { return closed.days.indexOf(d.dow) !== -1 || closed.dates.indexOf(d.date) !== -1; }
@@ -1812,7 +1929,7 @@ router.get('/', (req, res) => {
 
     var rainy = days.filter(function(d) { return !shut(d) && d.rain_chance >= 50; });
     var note  = '';
-    if (rainy.length && rainEffect !== null && Math.abs(rainEffect) >= 0.1) {
+    if (rainy.length && rainEffect !== null && rainSig && Math.abs(rainEffect) >= 0.1) {
       var pct = Math.round(Math.abs(rainEffect) * 100);
       note = 'Rain likely ' + rainy.map(function(d) { return d.is_today ? 'today' : DOW_SHORT[d.dow - 1]; }).join(', ') + '. ' +
         'Rainy days have averaged ' + pct + '% ' + (rainEffect < 0 ? 'fewer orders, so stock may last longer' : 'more orders, so stock may run out sooner') +
@@ -3230,14 +3347,44 @@ router.get('/stats', requireAdmin, async (req, res) => {
   }
 });
 
-// ?range=7 | 30 | all (default 30): days back from today in the store time zone.
+// The longest custom range, in days: long enough for years of history, short
+// enough that the day-by-day comparison stays quick.
+const MAX_INSIGHTS_DAYS = 5 * 366;
+
+// 'YYYY-MM-DD' that's a real date.
+function isDay(s) {
+  return typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) && new Date(`${s}T00:00:00Z`).toISOString().slice(0, 10) === s;
+}
+
+// The Insights range from the query, as { from, to, today } in the store's
+// time zone (see getInsights), or { error }.
+//   ?range=7 | 30 | all (default 30): days back from today.
+//   ?from=YYYY-MM-DD&to=YYYY-MM-DD: those days, both included. to defaults
+//   to today and stops there.
+function insightsRange(query, timezone) {
+  const today = new Intl.DateTimeFormat('en-CA', { timeZone: timezone }).format(new Date());
+  const back  = (n) => { const d = new Date(`${today}T00:00:00Z`); d.setUTCDate(d.getUTCDate() - n); return d.toISOString().slice(0, 10); };
+  if (query.from === undefined && query.to === undefined) {
+    if (query.range === 'all') return { from: null, to: today, today };
+    return { from: back(query.range === '7' ? 6 : 29), to: today, today };
+  }
+  const from = query.from;
+  let to = query.to === undefined ? today : query.to;
+  if (!isDay(from) || !isDay(to)) return { error: 'from and to must be dates, YYYY-MM-DD' };
+  if (to > today) to = today;
+  if (from > to) return { error: 'The range has to start on or before ' + (to === today ? 'today' : 'its end') };
+  if ((Date.parse(to) - Date.parse(from)) / 86400000 >= MAX_INSIGHTS_DAYS) return { error: 'Pick a range of 5 years or less' };
+  return { from, to, today };
+}
+
 router.get('/insights', requireAdmin, async (req, res) => {
-  const days = req.query.range === 'all' ? null : req.query.range === '7' ? 7 : 30;
   try {
     const settings = await getSettings();
+    const range    = insightsRange(req.query, settings.timezone);
+    if (range.error) return res.status(400).json({ error: range.error });
     const closed   = closures(settings);
     const [insights, weather] = await Promise.all([
-      getInsights(settings.timezone, days, closed),
+      getInsights(settings.timezone, range, closed),
       getWeatherInsights(settings.weather_location, settings.timezone, closed),
     ]);
     res.json({ ...insights, weather });
