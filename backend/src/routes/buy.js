@@ -640,18 +640,22 @@ router.get('/:device_id', async (req, res) => {
     // ── "Forgot something?" ──────────────────────────────────────────────────
     // After Pay, a few suggestions before going to Square: items often bought
     // with what's in the cart, then the best sellers of the categories the
-    // admin picked. Shown once per visit, and skipped when there's nothing to
-    // suggest. The checkout bar stays put, so Pay from there goes ahead.
+    // admin picked. Skipped when there's nothing to suggest. A customer who
+    // goes back to the menu and pays again sees it again only if their cart
+    // now brings up something it hasn't shown them this visit, and then just
+    // those items. The checkout bar stays put, so Pay from there goes ahead.
     var SUGGEST     = ${scriptJson(suggest)};
     var SUGGEST_MAX = 3;   // items per section
-    // The ids the step showed and when, once it has: kept for the visit so
-    // it isn't shown again, and so a checkout can say which were added. A
+    // This visit's record of the step: ids, the items it has shown; had,
+    // what was in the cart each time it opened; at, when it last opened.
+    // Neither is offered again (an item taken out of the cart was taken out
+    // on purpose), and ids also lets a checkout say which were added. A
     // visit ends after VISIT_MS, or when the thank-you page clears it, so a
     // tab left open or reused later starts afresh.
     var SUGGEST_KEY = 'onigiri_suggested_' + DEVICE_ID;
     var VISIT_MS    = 30 * 60 * 1000;
     var card        = document.querySelector('.card');
-    var shown       = null;   // { ids, at }
+    var shown       = null;   // { ids, had, at }
     var menuScroll  = 0;
     var cartLine       = document.getElementById('suggestCart');
     var stepOpenedAt   = 0;     // performance.now() when the step last opened
@@ -673,12 +677,23 @@ router.get('/:device_id', async (req, res) => {
       cartLine.appendChild(document.createTextNode(lines.join(', ')));
     }
 
-    function suggestedIds() {
+    // The record, or null before the step has opened or once the visit is over.
+    function visitRecord() {
       var s = shown;
       if (!s) {
         try { s = JSON.parse(sessionStorage.getItem(SUGGEST_KEY) || 'null'); } catch (e) { s = null; }
       }
-      return s && Array.isArray(s.ids) && Date.now() - s.at < VISIT_MS ? s.ids : null;
+      return s && Array.isArray(s.ids) && Date.now() - s.at < VISIT_MS ? s : null;
+    }
+
+    function suggestedIds() {
+      var s = visitRecord();
+      return s ? s.ids : null;
+    }
+
+    // a's ids, then any of b's not in it.
+    function union(a, b) {
+      return a.concat(b.filter(function(id) { return a.indexOf(id) === -1; }));
     }
 
     // Items that had a stepper when the page loaded. A sold-out row has
@@ -741,6 +756,20 @@ router.get('/:device_id', async (req, res) => {
       return sections;
     }
 
+    // The step's sections for the cart as it is now, less what it has already
+    // shown or found in the cart this visit, so it never offers the same item
+    // twice. Empty means nothing new: Pay goes straight to payment.
+    function newSuggestions(stock) {
+      var rec  = visitRecord();
+      var seen = {};
+      if (rec) union(rec.ids, Array.isArray(rec.had) ? rec.had : []).forEach(function(id) { seen[id] = true; });
+      return pickSuggestions(stock)
+        .map(function(s) {
+          return { title: s.title, featured: s.featured, ids: s.ids.filter(function(id) { return !seen[id]; }) };
+        })
+        .filter(function(s) { return s.ids.length > 0; });
+    }
+
     // Each suggestion is a copy of its row on the menu, stepper and all, and
     // its + stops at what's left now (on the menu too).
     function openSuggestions(sections, stock) {
@@ -771,7 +800,12 @@ router.get('/:device_id', async (req, res) => {
         section.appendChild(items);
         list.appendChild(section);
       });
-      shown = { ids: ids, at: Date.now() };
+      var rec = visitRecord();
+      shown = {
+        ids: union(rec ? rec.ids : [], ids),
+        had: union(rec && Array.isArray(rec.had) ? rec.had : [], Object.keys(cart).filter(inCart)),
+        at:  Date.now(),
+      };
       stepOpenedAt = performance.now();
       try { sessionStorage.setItem(SUGGEST_KEY, JSON.stringify(shown)); } catch (e) { /* storage unavailable */ }
 
@@ -848,7 +882,7 @@ router.get('/:device_id', async (req, res) => {
       // The second tap of a double tap on Pay would land on the step's Pay,
       // in the same place, and skip the step before it could be read.
       if (onStep && performance.now() - stepOpenedAt < STEP_SETTLE_MS) return;
-      if (!SUGGEST || onStep || suggestedIds() || !pickSuggestions(null).length) {
+      if (!SUGGEST || onStep || !newSuggestions(null).length) {
         checkout();
         return;
       }
@@ -863,7 +897,7 @@ router.get('/:device_id', async (req, res) => {
         recompute();
         // The steppers still work meanwhile: the cart may be empty now.
         if (!Object.keys(cart).some(inCart)) return;
-        var picks = pickSuggestions(stock);
+        var picks = newSuggestions(stock);
         if (picks.length) openSuggestions(picks, stock);
         else checkout();
       });

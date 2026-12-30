@@ -512,7 +512,7 @@ router.get('/', (req, res) => {
 
       <div class="card">
         <h2>Forgot something?</h2>
-        <p class="status-sub" style="margin:-0.5rem 0 1rem">Suggestions shown after a customer taps Pay, up to 3 per section. Items already in the cart or sold out are left out, and so is a category the cart already has something from. Shown once per visit, and only when there&rsquo;s something to suggest. Saved as you tap.</p>
+        <p class="status-sub" style="margin:-0.5rem 0 1rem">Suggestions shown after a customer taps Pay, up to 3 per section. Items already in the cart or sold out are left out, and so is a category the cart already has something from. Shown only when there&rsquo;s something to suggest. If the customer goes back to the menu and pays again, it comes back only with items they haven&rsquo;t been shown yet. Saved as you tap.</p>
         <div class="chips" id="suggestChips" role="group" aria-label="Sections to suggest"><p class="empty">Loading&#x2026;</p></div>
         <p class="status-sub" id="suggestNote"></p>
         <p class="msg" id="suggestMsg"></p>
