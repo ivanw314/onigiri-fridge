@@ -567,6 +567,19 @@ router.get('/:device_id', async (req, res) => {
       try { sessionStorage.setItem(CART_KEY, JSON.stringify(toSave)); } catch (e) { /* storage unavailable */ }
     }
 
+    // Back to this page as it was left, after paying: the thank-you page has
+    // emptied the saved cart, so this page's copy is emptied too. Back from
+    // Square without paying finds the cart still saved, and keeps it.
+    window.addEventListener('pageshow', function(e) {
+      if (!e.persisted) return;
+      var saved;
+      try { saved = sessionStorage.getItem(CART_KEY); } catch (err) { return; }
+      if (saved !== null) return;
+      Object.keys(cart).forEach(function(id) { cart[id].qty = 0; });
+      document.querySelectorAll('[data-qty-for]').forEach(function(el) { el.textContent = '0'; });
+      recompute();
+    });
+
     // Runs on every page view, including a browser back-navigation restored
     // from bfcache (which doesn't re-run the script above). If we left for
     // Square checkout and are now back, free up the pending order right
