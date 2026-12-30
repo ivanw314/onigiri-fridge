@@ -2485,7 +2485,7 @@ router.get('/', (req, res) => {
 
   function renderSuggest() {
     if (!suggestSettings || !categoriesLoaded) return;
-    var chips = [{ key: 'together', label: 'Often bought together', on: suggestSettings.together }]
+    var chips = [{ key: 'together', label: 'Customers also bought', on: suggestSettings.together }]
       .concat(categories.map(function(c) {
         return { key: c.id, label: 'Popular ' + c.name, on: suggestingCategory(c) };
       }));

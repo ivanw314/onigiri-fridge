@@ -31,7 +31,8 @@ const DEFAULTS = {
   // Stored as JSON.
   weather_location: null,
   // The buy page's "Forgot something?" step, shown after Pay: together turns
-  // on its "Often bought together" section, and categories lists the
+  // on its "Customers also bought" section (items often bought with what's
+  // in the cart), and categories lists the
   // categories (by id) that get a "Popular …" section. Nothing on means no
   // step. Stored as JSON.
   suggestions: { together: true, categories: [] },

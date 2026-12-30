@@ -308,6 +308,37 @@ router.get('/:device_id', async (req, res) => {
     .suggest-title { font-size: 1.15rem; font-weight: 700; outline: none; }
     .suggest-sub { font-size: 0.85rem; color: #777; margin-top: 0.25rem; }
     .suggest-list { margin-bottom: 1rem; }
+    /* "Customers also bought" (items often bought with what's in the cart)
+       stands out from the best sellers: a yellow box, star in the corner.
+       The box reaches into the card's margin, so its rows are as wide as
+       the other sections' and their steppers line up. */
+    .suggest-featured {
+      position: relative;
+      background: #fff8d9;
+      border: 1.5px solid #f2c230;
+      border-radius: 14px;
+      margin: 0 -0.75rem;
+      padding: 0.85rem calc(0.75rem - 1.5px) calc(0.75rem - 1.5px);
+    }
+    .suggest-featured .section-heading { color: #7a5600; padding-right: 1.25rem; }
+    .suggest-featured .item-row { background: #fff; border-color: #f0d98a; }
+    .star-badge {
+      position: absolute;
+      top: -0.75rem;
+      right: -0.6rem;
+      width: 1.9rem;
+      height: 1.9rem;
+      border-radius: 50%;
+      background: #f5b400;
+      color: #fff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 1.05rem;
+      line-height: 1;
+      box-shadow: 0 2px 6px rgba(160, 110, 0, 0.35);
+      transform: rotate(-12deg);
+    }
     .menu-section { scroll-margin-top: 4rem; }
     .section-heading {
       font-size: 0.78rem;
@@ -665,7 +696,7 @@ router.get('/:device_id', async (req, res) => {
         .filter(function(id) { return score[id] && !inCart(id) && inStock(id); })
         .sort(function(a, b) { return score[b] - score[a]; })
         .slice(0, SUGGEST_MAX);
-      if (together.length) sections.push({ title: 'Often bought together', ids: together });
+      if (together.length) sections.push({ title: 'Customers also bought', ids: together, featured: true });
       together.forEach(function(id) { used[id] = true; });
 
       SUGGEST.sections.forEach(function(s) {
@@ -689,6 +720,14 @@ router.get('/:device_id', async (req, res) => {
       list.innerHTML = '';
       sections.forEach(function(s) {
         var section = document.createElement('section');
+        if (s.featured) {
+          section.className = 'suggest-featured';
+          var star = document.createElement('span');
+          star.className = 'star-badge';
+          star.setAttribute('aria-hidden', 'true');
+          star.textContent = '★';
+          section.appendChild(star);
+        }
         var heading = document.createElement('h3');
         heading.className   = 'section-heading';
         heading.textContent = s.title;
