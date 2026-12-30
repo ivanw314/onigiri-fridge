@@ -223,6 +223,7 @@ router.get('/:device_id', async (req, res) => {
         <button class="back-link" id="suggestBack">‹ Back to menu</button>
         <h2 class="suggest-title" id="suggestTitle" tabindex="-1">Forgot something?</h2>
         <p class="suggest-sub">Tap + to add, or go ahead and pay.</p>
+        <p class="suggest-cart" id="suggestCart"></p>
         <div class="suggest-list" id="suggestList"></div>
       </div>` : ''}
       <div class="checkout-bar">
@@ -307,6 +308,18 @@ router.get('/:device_id', async (req, res) => {
     }
     .suggest-title { font-size: 1.15rem; font-weight: 700; outline: none; }
     .suggest-sub { font-size: 0.85rem; color: #777; margin-top: 0.25rem; }
+    /* What's in the cart already: the step lists only suggestions, and
+       without this the total would count items the customer can't see. */
+    .suggest-cart {
+      margin-top: 0.75rem;
+      padding: 0.55rem 0.75rem;
+      border-radius: 10px;
+      background: #f4f4ef;
+      font-size: 0.85rem;
+      color: #444;
+      overflow-wrap: anywhere;
+    }
+    .suggest-cart strong { color: #111; }
     .suggest-list { margin-bottom: 1rem; }
     /* "Customers also bought" (items often bought with what's in the cart)
        stands out from the best sellers: a yellow box, star in the corner.
@@ -554,6 +567,19 @@ router.get('/:device_id', async (req, res) => {
       try { sessionStorage.setItem(CART_KEY, JSON.stringify(toSave)); } catch (e) { /* storage unavailable */ }
     }
 
+    // Back to this page as it was left, after paying: the thank-you page has
+    // emptied the saved cart, so this page's copy is emptied too. Back from
+    // Square without paying finds the cart still saved, and keeps it.
+    window.addEventListener('pageshow', function(e) {
+      if (!e.persisted) return;
+      var saved;
+      try { saved = sessionStorage.getItem(CART_KEY); } catch (err) { return; }
+      if (saved !== null) return;
+      Object.keys(cart).forEach(function(id) { cart[id].qty = 0; });
+      document.querySelectorAll('[data-qty-for]').forEach(function(el) { el.textContent = '0'; });
+      recompute();
+    });
+
     // Runs on every page view, including a browser back-navigation restored
     // from bfcache (which doesn't re-run the script above). If we left for
     // Square checkout and are now back, free up the pending order right
@@ -620,36 +646,67 @@ router.get('/:device_id', async (req, res) => {
       row.qty = Math.max(0, Math.min(row.maxQty, next));
       document.querySelectorAll('[data-qty-for="' + id + '"]').forEach(function(el) { el.textContent = row.qty; });
       recompute();
+      showCartLine();
       saveCart();
     });
 
     // ── "Forgot something?" ──────────────────────────────────────────────────
     // After Pay, a few suggestions before going to Square: items often bought
     // with what's in the cart, then the best sellers of the categories the
-    // admin picked. Shown once per visit, and skipped when there's nothing to
-    // suggest. The checkout bar stays put, so Pay from there goes ahead.
+    // admin picked. Skipped when there's nothing to suggest. A customer who
+    // goes back to the menu and pays again sees it again only if their cart
+    // now brings up something it hasn't shown them this visit, and then just
+    // those items. The checkout bar stays put, so Pay from there goes ahead.
     var SUGGEST     = ${scriptJson(suggest)};
     var SUGGEST_MAX = 3;   // items per section
-    // The ids the step showed and when, once it has: kept for the visit so
-    // it isn't shown again, and so a checkout can say which were added. A
+    // This visit's record of the step: ids, the items it has shown; had,
+    // what was in the cart each time it opened; at, when it last opened.
+    // Neither is offered again (an item taken out of the cart was taken out
+    // on purpose), and ids also lets a checkout say which were added. A
     // visit ends after VISIT_MS, or when the thank-you page clears it, so a
     // tab left open or reused later starts afresh.
     var SUGGEST_KEY = 'onigiri_suggested_' + DEVICE_ID;
     var VISIT_MS    = 30 * 60 * 1000;
     var card        = document.querySelector('.card');
-    var shown       = null;   // { ids, at }
+    var shown       = null;   // { ids, had, at }
     var menuScroll  = 0;
+    var cartLine       = document.getElementById('suggestCart');
     var stepOpenedAt   = 0;     // performance.now() when the step last opened
     var STEP_SETTLE_MS = 500;   // Pay on the step does nothing for this long
 
     function inCart(id) { return cart[id].qty > 0; }
 
-    function suggestedIds() {
+    // "In your cart: …" at the top of the step, in menu order, so the total
+    // adds up. Kept current as items are added there.
+    function showCartLine() {
+      if (!cartLine) return;
+      var lines = rows
+        .filter(function(r) { return inCart(r.getAttribute('data-id')); })
+        .map(function(r) { return r.querySelector('.item-row-name').textContent + ' ×' + cart[r.getAttribute('data-id')].qty; });
+      var label = document.createElement('strong');
+      label.textContent = 'In your cart: ';
+      cartLine.textContent = '';
+      cartLine.appendChild(label);
+      cartLine.appendChild(document.createTextNode(lines.join(', ')));
+    }
+
+    // The record, or null before the step has opened or once the visit is over.
+    function visitRecord() {
       var s = shown;
       if (!s) {
         try { s = JSON.parse(sessionStorage.getItem(SUGGEST_KEY) || 'null'); } catch (e) { s = null; }
       }
-      return s && Array.isArray(s.ids) && Date.now() - s.at < VISIT_MS ? s.ids : null;
+      return s && Array.isArray(s.ids) && Date.now() - s.at < VISIT_MS ? s : null;
+    }
+
+    function suggestedIds() {
+      var s = visitRecord();
+      return s ? s.ids : null;
+    }
+
+    // a's ids, then any of b's not in it.
+    function union(a, b) {
+      return a.concat(b.filter(function(id) { return a.indexOf(id) === -1; }));
     }
 
     // Items that had a stepper when the page loaded. A sold-out row has
@@ -712,6 +769,20 @@ router.get('/:device_id', async (req, res) => {
       return sections;
     }
 
+    // The step's sections for the cart as it is now, less what it has already
+    // shown or found in the cart this visit, so it never offers the same item
+    // twice. Empty means nothing new: Pay goes straight to payment.
+    function newSuggestions(stock) {
+      var rec  = visitRecord();
+      var seen = {};
+      if (rec) union(rec.ids, Array.isArray(rec.had) ? rec.had : []).forEach(function(id) { seen[id] = true; });
+      return pickSuggestions(stock)
+        .map(function(s) {
+          return { title: s.title, featured: s.featured, ids: s.ids.filter(function(id) { return !seen[id]; }) };
+        })
+        .filter(function(s) { return s.ids.length > 0; });
+    }
+
     // Each suggestion is a copy of its row on the menu, stepper and all, and
     // its + stops at what's left now (on the menu too).
     function openSuggestions(sections, stock) {
@@ -742,10 +813,16 @@ router.get('/:device_id', async (req, res) => {
         section.appendChild(items);
         list.appendChild(section);
       });
-      shown = { ids: ids, at: Date.now() };
+      var rec = visitRecord();
+      shown = {
+        ids: union(rec ? rec.ids : [], ids),
+        had: union(rec && Array.isArray(rec.had) ? rec.had : [], Object.keys(cart).filter(inCart)),
+        at:  Date.now(),
+      };
       stepOpenedAt = performance.now();
       try { sessionStorage.setItem(SUGGEST_KEY, JSON.stringify(shown)); } catch (e) { /* storage unavailable */ }
 
+      showCartLine();
       menuScroll = window.scrollY;
       card.classList.add('suggesting');
       // So the phone's back button returns to the menu rather than leaving.
@@ -818,7 +895,7 @@ router.get('/:device_id', async (req, res) => {
       // The second tap of a double tap on Pay would land on the step's Pay,
       // in the same place, and skip the step before it could be read.
       if (onStep && performance.now() - stepOpenedAt < STEP_SETTLE_MS) return;
-      if (!SUGGEST || onStep || suggestedIds() || !pickSuggestions(null).length) {
+      if (!SUGGEST || onStep || !newSuggestions(null).length) {
         checkout();
         return;
       }
@@ -833,7 +910,7 @@ router.get('/:device_id', async (req, res) => {
         recompute();
         // The steppers still work meanwhile: the cart may be empty now.
         if (!Object.keys(cart).some(inCart)) return;
-        var picks = pickSuggestions(stock);
+        var picks = newSuggestions(stock);
         if (picks.length) openSuggestions(picks, stock);
         else checkout();
       });
