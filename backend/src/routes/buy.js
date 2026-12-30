@@ -223,6 +223,7 @@ router.get('/:device_id', async (req, res) => {
         <button class="back-link" id="suggestBack">‹ Back to menu</button>
         <h2 class="suggest-title" id="suggestTitle" tabindex="-1">Forgot something?</h2>
         <p class="suggest-sub">Tap + to add, or go ahead and pay.</p>
+        <p class="suggest-cart" id="suggestCart"></p>
         <div class="suggest-list" id="suggestList"></div>
       </div>` : ''}
       <div class="checkout-bar">
@@ -307,6 +308,18 @@ router.get('/:device_id', async (req, res) => {
     }
     .suggest-title { font-size: 1.15rem; font-weight: 700; outline: none; }
     .suggest-sub { font-size: 0.85rem; color: #777; margin-top: 0.25rem; }
+    /* What's in the cart already: the step lists only suggestions, and
+       without this the total would count items the customer can't see. */
+    .suggest-cart {
+      margin-top: 0.75rem;
+      padding: 0.55rem 0.75rem;
+      border-radius: 10px;
+      background: #f4f4ef;
+      font-size: 0.85rem;
+      color: #444;
+      overflow-wrap: anywhere;
+    }
+    .suggest-cart strong { color: #111; }
     .suggest-list { margin-bottom: 1rem; }
     /* "Customers also bought" (items often bought with what's in the cart)
        stands out from the best sellers: a yellow box, star in the corner.
@@ -620,6 +633,7 @@ router.get('/:device_id', async (req, res) => {
       row.qty = Math.max(0, Math.min(row.maxQty, next));
       document.querySelectorAll('[data-qty-for="' + id + '"]').forEach(function(el) { el.textContent = row.qty; });
       recompute();
+      showCartLine();
       saveCart();
     });
 
@@ -639,10 +653,25 @@ router.get('/:device_id', async (req, res) => {
     var card        = document.querySelector('.card');
     var shown       = null;   // { ids, at }
     var menuScroll  = 0;
+    var cartLine       = document.getElementById('suggestCart');
     var stepOpenedAt   = 0;     // performance.now() when the step last opened
     var STEP_SETTLE_MS = 500;   // Pay on the step does nothing for this long
 
     function inCart(id) { return cart[id].qty > 0; }
+
+    // "In your cart: …" at the top of the step, in menu order, so the total
+    // adds up. Kept current as items are added there.
+    function showCartLine() {
+      if (!cartLine) return;
+      var lines = rows
+        .filter(function(r) { return inCart(r.getAttribute('data-id')); })
+        .map(function(r) { return r.querySelector('.item-row-name').textContent + ' ×' + cart[r.getAttribute('data-id')].qty; });
+      var label = document.createElement('strong');
+      label.textContent = 'In your cart: ';
+      cartLine.textContent = '';
+      cartLine.appendChild(label);
+      cartLine.appendChild(document.createTextNode(lines.join(', ')));
+    }
 
     function suggestedIds() {
       var s = shown;
@@ -746,6 +775,7 @@ router.get('/:device_id', async (req, res) => {
       stepOpenedAt = performance.now();
       try { sessionStorage.setItem(SUGGEST_KEY, JSON.stringify(shown)); } catch (e) { /* storage unavailable */ }
 
+      showCartLine();
       menuScroll = window.scrollY;
       card.classList.add('suggesting');
       // So the phone's back button returns to the menu rather than leaving.
