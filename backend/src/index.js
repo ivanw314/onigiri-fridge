@@ -14,6 +14,7 @@ const { initDevicesTable, expireTestModes } = require('./deviceStore');
 const { initActivityTable, logActivity } = require('./activityLog');
 const { initWeatherTable, refreshWeather } = require('./weather');
 const { initFirmwareTable } = require('./firmwareStore');
+const { initSuggestionTable } = require('./suggestionLog');
 const { createRefund } = require('./square');
 
 const app = express();
@@ -139,6 +140,7 @@ async function start() {
   await initActivityTable();
   await initWeatherTable();
   await initFirmwareTable();
+  await initSuggestionTable();
   // A restart loses in-memory state (which unlock came from the admin panel,
   // the device's last heartbeat), so mark it on the timeline.
   await logActivity({ source: 'server', event: 'started' });

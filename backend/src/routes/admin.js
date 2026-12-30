@@ -15,8 +15,10 @@ const {
 } = require('../itemStore');
 const { createRefund, sandboxConfigured, sandboxWebhookUrl } = require('../square');
 const { getDevice, isTestOn, setTestMode, TEST_MODE_MINUTES, getPause, setPaused, PAUSE_NOTE_MAX } = require('../deviceStore');
-const { US_TIMEZONES, getSettings, setSetting, normalizeClosedDates, closures, normalizeSuggestions } = require('../settingsStore');
+const { US_TIMEZONES, getSettings, setSetting, normalizeClosedDates, closures, mergeSuggestions } = require('../settingsStore');
 const { setLocation, getWeatherInsights } = require('../weather');
+const { SIGNIFICANT } = require('../stats');
+const { getSuggestionInsights, HOLDOUT_SHARE } = require('../suggestionLog');
 const {
   MAX_BYTES: FIRMWARE_MAX_BYTES, LINK_MINUTES: FIRMWARE_LINK_MINUTES,
   inspectFirmware, saveFirmware, getCurrentFirmware, firmwarePath, firmwareToken, redactFirmwareUrl,
@@ -224,7 +226,13 @@ router.get('/', (req, res) => {
     #deviceTab[data-view="fridge"]    [data-view]:not([data-view="fridge"]),
     #deviceTab[data-view="store"]     [data-view]:not([data-view="store"]),
     #deviceTab[data-view="activity"]  [data-view]:not([data-view="activity"]) { display: none; }
-    #rangeChips { margin-bottom: 0; }
+    .range-bar { display: flex; flex-direction: column; gap: 0.5rem; }
+    .range-bar .chips { margin-bottom: 0; }
+    .range-bar input { margin-bottom: 0; }
+    .range-label { font-size: 0.85rem; font-weight: 600; color: #555; }
+    .range-bar .msg { margin: 0; }
+    .range-bar .msg:empty, .range-label:empty { display: none; }
+    .sig { margin-left: 1px; }
     .tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1.1rem 0.75rem; }
     .tile-num { font-size: 1.2rem; font-weight: 700; line-height: 1.1; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
     .tile-delta { font-size: 0.72rem; font-weight: 600; color: #999; margin-top: 0.2rem; font-variant-numeric: tabular-nums; }
@@ -241,6 +249,14 @@ router.get('/', (req, res) => {
     .share.first span { background: #111; }
     #pairsBox { margin-top: 1.5rem; }
     #pairsBox .by-item { margin-top: 0; padding-top: 0; border-top: none; }
+    .sg-star { color: #f5b400; }
+    .ho-grid { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; font-size: 0.88rem; }
+    .ho-grid > span { padding: 0.45rem 0 0.45rem 1rem; border-top: 1px solid #f0f0f0; text-align: right; font-variant-numeric: tabular-nums; }
+    .ho-grid > .ho-label { padding-left: 0; text-align: left; overflow-wrap: anywhere; }
+    .ho-grid > .ho-head { border-top: none; padding-top: 0; font-size: 0.72rem; font-weight: 600; color: #999; }
+    .tiles > .empty { grid-column: 1 / -1; }
+    .tile-sub { font-size: 0.72rem; color: #999; margin-top: 0.2rem; font-variant-numeric: tabular-nums; }
+    #sgItems { margin-top: 0; padding-top: 0; border-top: none; }
     .fc-row { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.6rem 0; border-top: 1px solid #f0f0f0; }
     .fc-row:first-child { border-top: none; padding-top: 0; }
     .fc-name { font-weight: 600; font-size: 0.9rem; }
@@ -512,9 +528,12 @@ router.get('/', (req, res) => {
 
       <div class="card">
         <h2>Forgot something?</h2>
-        <p class="status-sub" style="margin:-0.5rem 0 1rem">Suggestions shown after a customer taps Pay, up to 3 per section. Items already in the cart or sold out are left out, and so is a category the cart already has something from. Shown once per visit, and only when there&rsquo;s something to suggest. Saved as you tap.</p>
+        <p class="status-sub" style="margin:-0.5rem 0 1rem">Suggestions shown after a customer taps Pay, up to 3 per section. Items already in the cart or sold out are left out, and so is a category the cart already has something from. Shown only when there&rsquo;s something to suggest. If the customer goes back to the menu and pays again, it comes back only with items they haven&rsquo;t been shown yet. Saved as you tap.</p>
         <div class="chips" id="suggestChips" role="group" aria-label="Sections to suggest"><p class="empty">Loading&#x2026;</p></div>
         <p class="status-sub" id="suggestNote"></p>
+        <h3 class="item-group-heading chart-heading">Holdout test</h3>
+        <p class="status-sub" style="margin:0 0 0.75rem">Is the step adding sales, or taking credit for things customers would have bought anyway? While this is on, a random 1 in ${Math.round(1 / HOLDOUT_SHARE)} customers who&rsquo;d see the step skip it, and Insights &rarr; Sales compares what the two groups spend. It takes a while: at one fridge&rsquo;s traffic, a big difference (around 20% more spend) shows up in a few months, a modest one (10%) in most of a year, and a small one may never. Check it as often as you like, and turn it off once it has an answer. Off pauses it; on again carries on the same test.</p>
+        <div class="chips" id="holdoutChips" role="group" aria-label="Holdout test"></div>
         <p class="msg" id="suggestMsg"></p>
       </div>
     </section>
@@ -542,11 +561,26 @@ router.get('/', (req, res) => {
         <button data-show="weather" aria-pressed="false">Weather</button>
       </div>
 
-      <!-- Sales: everything here follows the range buttons. -->
-      <div class="chips" id="rangeChips" data-view="sales" role="group" aria-label="Time range">
-        <button class="chip" data-range="7" aria-pressed="false">7 days</button>
-        <button class="chip" data-range="30" aria-pressed="false">30 days</button>
-        <button class="chip" data-range="all" aria-pressed="false">All time</button>
+      <!-- Sales: everything here follows the range picked here. -->
+      <div class="range-bar" data-view="sales">
+        <div class="chips" id="rangeChips" role="group" aria-label="Time range">
+          <button class="chip" data-range="7" aria-pressed="false">7 days</button>
+          <button class="chip" data-range="30" aria-pressed="false">30 days</button>
+          <button class="chip" data-range="all" aria-pressed="false">All time</button>
+          <button class="chip" data-range="custom" aria-pressed="false">Custom</button>
+        </div>
+        <div class="two-col" id="rangeCustom" hidden>
+          <div>
+            <label class="field-label" for="rangeFrom">From</label>
+            <input type="date" id="rangeFrom">
+          </div>
+          <div>
+            <label class="field-label" for="rangeTo">To</label>
+            <input type="date" id="rangeTo">
+          </div>
+        </div>
+        <p class="range-label" id="rangeLabel"></p>
+        <p class="msg" id="rangeMsg"></p>
       </div>
 
       <div class="card" data-view="sales">
@@ -571,6 +605,26 @@ router.get('/', (req, res) => {
         <div id="pairsBox" hidden>
           <h3 class="item-group-heading">Often bought together</h3>
           <ul class="by-item" id="pairs"></ul>
+        </div>
+      </div>
+
+      <!-- How the buy page's step before payment did over the range. -->
+      <div class="card" data-view="sales" id="sgCard" hidden>
+        <h2>Forgot something?</h2>
+        <div class="tiles" id="sgTiles"></div>
+        <div id="sgSectionsBox" hidden>
+          <h3 class="item-group-heading chart-heading">By section</h3>
+          <div id="sgSections"></div>
+        </div>
+        <div id="sgItemsBox" hidden>
+          <h3 class="item-group-heading chart-heading">Most added</h3>
+          <ul class="by-item" id="sgItems"></ul>
+        </div>
+        <div class="ins-notes" id="sgNotes"></div>
+        <!-- The holdout test: the whole test, whatever the range. -->
+        <div id="sgTestBox" hidden>
+          <h3 class="item-group-heading chart-heading">Holdout test</h3>
+          <div id="sgTest"></div>
         </div>
       </div>
 
@@ -619,6 +673,7 @@ router.get('/', (req, res) => {
           <h3 class="item-group-heading chart-heading">By item</h3>
           <div id="wxItems"></div>
         </div>
+        <p class="hint" id="wxSigNote" style="margin:1rem 0 0" hidden>* means p &lt; 0.05.</p>
       </div>
     </section>
 
@@ -1280,15 +1335,34 @@ router.get('/', (req, res) => {
 
   // ── Insights ────────────────────────────────────────────────────────────────
 
-  var RANGES       = ['7', '30', 'all'];
+  var RANGES       = ['7', '30', 'all', 'custom'];
+  var SIGNIFICANT  = ${SIGNIFICANT};   // a p-value under this gets a * (see stats.js)
   var DOW_SHORT    = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
   var DOW_PLURAL   = ['Mondays', 'Tuesdays', 'Wednesdays', 'Thursdays', 'Fridays', 'Saturdays', 'Sundays'];
   var hourChart    = barChart(document.getElementById('hourChart'), document.getElementById('hourReadout'));
   var dowChart     = barChart(document.getElementById('dowChart'), document.getElementById('dowReadout'));
   var insightsReq  = 0;
+  var rangeFrom    = document.getElementById('rangeFrom');
+  var rangeTo      = document.getElementById('rangeTo');
+  var rangeMsg     = document.getElementById('rangeMsg');
+  // '7', '30', 'all' or 'custom', which uses custom's dates ('YYYY-MM-DD';
+  // to '' runs to today). Remembered between visits.
   var insightsRange = '30';
-  try { insightsRange = localStorage.getItem('insightsRange') || '30'; } catch (e) {}
-  if (RANGES.indexOf(insightsRange) === -1) insightsRange = '30';
+  var custom       = { from: '', to: '' };
+  var shownRange   = null;   // the range on screen, from the last load
+  try {
+    insightsRange = localStorage.getItem('insightsRange') || '30';
+    custom = { from: localStorage.getItem('insightsFrom') || '', to: localStorage.getItem('insightsTo') || '' };
+  } catch (e) {}
+  if (RANGES.indexOf(insightsRange) === -1 || (insightsRange === 'custom' && !custom.from)) insightsRange = '30';
+
+  function saveRange() {
+    try {
+      localStorage.setItem('insightsRange', insightsRange);
+      localStorage.setItem('insightsFrom', custom.from);
+      localStorage.setItem('insightsTo', custom.to);
+    } catch (err) {}
+  }
 
   function markRange() {
     document.querySelectorAll('#rangeChips .chip').forEach(function(c) {
@@ -1296,6 +1370,18 @@ router.get('/', (req, res) => {
       c.classList.toggle('active', on);
       c.setAttribute('aria-pressed', on ? 'true' : 'false');
     });
+    document.getElementById('rangeCustom').hidden = insightsRange !== 'custom';
+    rangeFrom.value = custom.from;
+    rangeTo.value   = custom.to;
+    limitRangeInputs();
+  }
+
+  // Neither date can be after today, and to can't be before from.
+  function limitRangeInputs() {
+    var today = storeToday();
+    rangeFrom.max = rangeTo.value && rangeTo.value < today ? rangeTo.value : today;
+    rangeTo.min   = rangeFrom.value;
+    rangeTo.max   = today;
   }
   markRange();
 
@@ -1303,32 +1389,81 @@ router.get('/', (req, res) => {
     var chip = e.target.closest('.chip');
     if (!chip) return;
     insightsRange = chip.getAttribute('data-range');
-    try { localStorage.setItem('insightsRange', insightsRange); } catch (err) {}
+    // Custom starts from the range on screen the first time.
+    if (insightsRange === 'custom' && !custom.from && shownRange && shownRange.from) {
+      custom = { from: shownRange.from, to: shownRange.to };
+    }
+    saveRange();
     markRange();
     refreshInsights();
   });
+
+  function customChanged() {
+    limitRangeInputs();
+    if (!rangeFrom.value) return;   // still picking
+    if (rangeTo.value && rangeTo.value < rangeFrom.value) {
+      flashMsg(rangeMsg, 'msg err', 'The range can’t end before it starts.', 5000);
+      return;
+    }
+    if (rangeFrom.value === custom.from && rangeTo.value === custom.to) return;
+    custom = { from: rangeFrom.value, to: rangeTo.value };
+    saveRange();
+    refreshInsights();
+  }
+  rangeFrom.addEventListener('change', customChanged);
+  rangeTo.addEventListener('change', customChanged);
 
   // Sales / Stock / Weather. One request fills all three, so switching is
   // instant. Remembered, like the range.
   viewSwitch('insightsTab', 'insightsViews', 'insightsView');
 
   function refreshInsights() {
-    var req = ++insightsReq;
-    api('GET', '/admin/insights?range=' + insightsRange).then(function(ins) {
+    var req   = ++insightsReq;
+    var query = insightsRange !== 'custom' ? 'range=' + insightsRange
+      : 'from=' + encodeURIComponent(custom.from) + (custom.to ? '&to=' + encodeURIComponent(custom.to) : '');
+    api('GET', '/admin/insights?' + query).then(function(ins) {
       if (req !== insightsReq) return;
+      shownRange = ins.range;
+      if (rangeMsg.className.indexOf('err') !== -1) flashMsg(rangeMsg, 'msg', '');
       // Closed weekdays and dates. any: whether there are closures at all, so
       // the wording says "open days".
       var closed = { days: ins.range.closed_days, dates: ins.range.closed_dates };
       closed.any = closed.days.length > 0 || closed.dates.length > 0;
+      renderRangeLabel(ins.range);
       renderSummary(ins.summary, ins.previous, ins.range, closed);
       renderHours(ins.byHour, ins.range.days_counted);
       renderWeekdays(ins.byWeekday, closed);
       renderTopItems(ins.topItems, ins.summary.items, ins.pairs);
+      renderSuggestStats(ins.suggestions, ins.summary.revenue_cents, ins.range);
       renderSellouts(ins.sellouts, closed);
       renderWeather(ins.weather, closed);
       renderForecast(ins.forecast);
       renderWeatherStrip(ins.weather, closed);
-    }).catch(function() {});
+    }).catch(function(err) {
+      // A custom range the server won't take (e.g. over 5 years) says why.
+      if (req === insightsReq && err.status === 400) flashMsg(rangeMsg, 'msg err', err.message);
+    });
+  }
+
+  // Which days the Sales view covers: "Dec 23 – 29, 2026 · 7 days".
+  function renderRangeLabel(range) {
+    var el = document.getElementById('rangeLabel');
+    if (!range.from) { el.textContent = 'All time · no sales yet'; return; }
+    var text = closureLabel(range) + ' · ' + (range.all_time ? 'all time' : plural(range.days, 'day'));
+    if (!range.all_time && range.first_sale && range.from < range.first_sale) {
+      text += ' · first sale ' + dayDate(range.first_sale).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+    }
+    el.textContent = text;
+  }
+
+  // A * for a p-value under SIGNIFICANT: a difference unlikely to be chance.
+  // wxStars: whether the weather card has given out any, for its footnote.
+  var wxStars = false;
+  function isSig(p) { return p !== null && p !== undefined && p < SIGNIFICANT; }
+  function sigMark(p) {
+    if (!isSig(p)) return '';
+    wxStars = true;
+    return '*';
   }
 
   function plural(n, word) { return n + ' ' + word + (n === 1 ? '' : 's'); }
@@ -1340,27 +1475,31 @@ router.get('/', (req, res) => {
   // p: the same totals for the stretch just before the range, or null.
   // Revenue, orders and items compare per open day, so a range that happens
   // to hold an extra closed day isn't marked down for it. The per-order
-  // figures compare as they are.
+  // figures compare as they are. A * marks a change unlikely to be chance
+  // (p.p, from the server).
   function renderSummary(s, p, range, closed) {
     var days = range.days_counted;   // open days in the range, from the first sale
+    var anySig = false;
     function perDay(v, d) { return d ? v / d : 0; }
-    function delta(cur, prev) {
+    function delta(cur, prev, pValue) {
       if (!prev) return '';
       var pct = Math.round((cur / prev - 1) * 100);
+      var sig = pct !== 0 && isSig(pValue);
+      if (sig) anySig = true;
       return '<div class="tile-delta' + (pct > 0 ? ' up' : pct < 0 ? ' down' : '') + '">' +
-        (pct > 0 ? '▲ ' : pct < 0 ? '▼ ' : '') + Math.abs(pct) + '%</div>';
+        (pct > 0 ? '▲ ' : pct < 0 ? '▼ ' : '') + Math.abs(pct) + '%' + (sig ? '<span class="sig">*</span>' : '') + '</div>';
     }
     function tile(value, label, change) {
       return '<div class="tile"><div class="tile-num">' + value + '</div><div class="stat-label">' + label + '</div>' + (change || '') + '</div>';
     }
     document.getElementById('insSummary').innerHTML =
-      tile(money(s.revenue_cents), 'Revenue', p && delta(perDay(s.revenue_cents, days), perDay(p.revenue_cents, p.open_days))) +
-      tile(s.orders, 'Orders', p && delta(perDay(s.orders, days), perDay(p.orders, p.open_days))) +
-      tile(s.items, 'Items sold', p && delta(perDay(s.items, days), perDay(p.items, p.open_days))) +
+      tile(money(s.revenue_cents), 'Revenue', p && delta(perDay(s.revenue_cents, days), perDay(p.revenue_cents, p.open_days), p.p.revenue)) +
+      tile(s.orders, 'Orders', p && delta(perDay(s.orders, days), perDay(p.orders, p.open_days), p.p.orders)) +
+      tile(s.items, 'Items sold', p && delta(perDay(s.items, days), perDay(p.items, p.open_days), p.p.items)) +
       tile(s.orders ? money(s.avg_order_cents) : '—', 'Avg order',
-        p && s.orders && p.orders && delta(s.avg_order_cents, p.revenue_cents / p.orders)) +
+        p && s.orders && p.orders && delta(s.avg_order_cents, p.revenue_cents / p.orders, p.p.avg_order)) +
       tile(s.orders ? s.items_per_order.toFixed(1) : '—', 'Items / order',
-        p && s.orders && p.orders && delta(s.items_per_order, p.items / p.orders)) +
+        p && s.orders && p.orders && delta(s.items_per_order, p.items / p.orders, p.p.items_per_order)) +
       tile(s.orders || s.refunded ? Math.round(s.refund_rate * 100) + '%' : '—', 'Refunded (' + s.refunded + ')');
 
     var notes = [];
@@ -1368,8 +1507,12 @@ router.get('/', (req, res) => {
       notes.push('Averages ' + money(s.revenue_cents / days) + ' and ' + (s.orders / days).toFixed(1) + ' orders a day across ' +
         plural(days, closed.any ? 'open day' : 'day') + '.');
     }
-    if (p) notes.push('Arrows compare with the previous ' + plural(range.days, 'day') + (closed.any ? ', per open day' : '') + '.');
-    else if (range.days) notes.push('A comparison with the previous ' + plural(range.days, 'day') + ' shows once sales go back that far.');
+    var before = range.days === 1 ? 'the day before' : 'the ' + range.days + ' days before';
+    if (p) {
+      notes.push('Arrows compare with ' + closureLabel(p) + ', ' + before + (closed.any ? ', per open day' : '') + '.');
+      if (anySig) notes.push('* means p &lt; 0.05.');
+    }
+    else if (range.days) notes.push('A comparison with ' + before + ' shows once sales go back that far.');
     if (s.abandoned) notes.push(plural(s.abandoned, 'checkout') + ' started but never paid.');
     document.getElementById('insNotes').innerHTML = notes.map(function(t) { return '<p class="hint">' + t + '</p>'; }).join('');
   }
@@ -1413,6 +1556,119 @@ router.get('/', (req, res) => {
         readout: DOW_PLURAL[d.dow - 1] + ': ' + avg[i].toFixed(1) + ' orders on average (' + d.orders + ' total)',
       };
     }), 'Busiest: ' + DOW_PLURAL[rows[peak].dow - 1] + ', ' + avg[peak].toFixed(1) + ' orders on average');
+  }
+
+  // The "Forgot something?" step over the range: what it added to paid
+  // orders, how often an order took something from it, and how often a
+  // customer who saw it left without going on to pay. Hidden while the step
+  // is off and has nothing to show for the range.
+  function renderSuggestStats(sg, revenueCents, range) {
+    var cardEl = document.getElementById('sgCard');
+    var any    = sg.visits > 0 || sg.orders > 0;
+    cardEl.hidden = !any && !sg.test && !sg.enabled;
+    if (cardEl.hidden) return;
+    renderHoldout(sg.test, sg.holdout_on, sg.holdout_since);
+    function pct(n, d) { return d ? Math.round(n / d * 100) + '%' : '—'; }
+    function tile(value, label, sub) {
+      return '<div class="tile"><div class="tile-num">' + value + '</div><div class="stat-label">' + label + '</div>' +
+        '<div class="tile-sub">' + sub + '</div></div>';
+    }
+    var left = sg.visits - sg.checked_out;
+    document.getElementById('sgTiles').innerHTML = !any ? '<p class="empty">Not shown in this range.</p>' :
+      tile(money(sg.revenue_cents), 'Extra sales',
+        plural(sg.units, 'item') + (revenueCents ? ' · ' + pct(sg.revenue_cents, revenueCents) + ' of revenue' : '')) +
+      tile(pct(sg.took, sg.orders), 'Took a suggestion', sg.took + ' of ' + plural(sg.orders, 'paid order')) +
+      tile(pct(left, sg.visits), 'Left at the step', sg.visits ? left + ' of ' + plural(sg.visits, 'visit') : 'No visits recorded');
+
+    var sections = any ? sg.sections : [];
+    document.getElementById('sgSectionsBox').hidden = !sections.length;
+    document.getElementById('sgSections').innerHTML = sections.map(function(s) {
+      return '<div class="fc-row">' +
+        '<div><div class="fc-name">' + (s.key === 'together' ? '<span class="sg-star" aria-hidden="true">★</span> ' : '') + escapeAttr(s.name) + '</div>' +
+        '<div class="item-price">Shown in ' + plural(s.visits, 'visit') + '</div></div>' +
+        '<span class="fc-eta">' + s.units + ' added' + (s.units ? ' · ' + money(s.revenue_cents) : '') + '</span>' +
+      '</div>';
+    }).join('');
+
+    var items = any ? sg.items : [];
+    document.getElementById('sgItemsBox').hidden = !items.length;
+    document.getElementById('sgItems').innerHTML = items.map(function(it) {
+      return '<li><span>' + escapeAttr(it.item_name) + '</span><span class="num">' + it.units + ' · ' + money(it.revenue_cents) + '</span></li>';
+    }).join('');
+
+    var notes = [];
+    if (any) {
+      if (sg.visits) {
+        notes.push('Seen in ' + plural(sg.visits, 'visit') + ': ' + sg.checked_out + ' went on to checkout and ' + sg.paid_visits + ' paid.');
+      }
+      notes.push('Extra sales are suggested items customers added after seeing them, on the step or back on the menu, in paid orders. Some might have been bought anyway.');
+      var since = sg.visits_since;
+      if (!since || (range.from && range.from < since)) {
+        notes.push(!since ? 'Visits, and so who left at the step, start being recorded once this update is live.'
+          : 'Visits, and so who left at the step, are recorded from ' + dayDate(since).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) + '.');
+      }
+    }
+    document.getElementById('sgNotes').innerHTML = notes.map(function(t) { return '<p class="hint">' + t + '</p>'; }).join('');
+  }
+
+  // The holdout test since it was first turned on, whatever the range: the
+  // customers who saw the step against those it was kept from at random (a
+  // customer is a visit that tapped Pay with something to suggest), and the
+  // verdict on what they spent. Shown while the test is on or has results.
+  function renderHoldout(t, on, since) {
+    var box = document.getElementById('sgTestBox');
+    box.hidden = !t && !on;
+    if (box.hidden) return;
+    var el = document.getElementById('sgTest');
+    var started = since ? dayDate(since).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : null;
+    var status = on ? 'On' + (started ? ' since ' + started : '') : 'Paused: everyone sees the step';
+    if (!t) {
+      el.innerHTML = '<p class="empty">' + status + '. No customers in the test yet: each one counts from two hours after they tap Pay.</p>';
+      return;
+    }
+    var a = t.shown;
+    var b = t.held;
+    function per(n, d) { return d ? n / d : null; }
+    function row(label, x, y, show) {
+      return '<span class="ho-label">' + label + '</span><span>' + (x === null ? '—' : show(x)) + '</span><span>' +
+        (y === null ? '—' : show(y)) + '</span>';
+    }
+    function pctOf(v) { return Math.round(v * 100) + '%'; }
+    var html = '<div class="ho-grid">' +
+      '<span class="ho-head"></span><span class="ho-head">Saw it</span><span class="ho-head">Skipped</span>' +
+      row('Customers', a.visits, b.visits, String) +
+      row('Paid', per(a.paid, a.visits), per(b.paid, b.visits), pctOf) +
+      row('Items each', per(a.items, a.visits), per(b.items, b.visits), function(v) { return v.toFixed(2); }) +
+      row('Spend each', per(a.revenue_cents, a.visits), per(b.revenue_cents, b.visits), money) +
+      '</div>';
+
+    var starred = false;
+    var verdict;
+    if (!t.balanced) {
+      verdict = 'Something&rsquo;s wrong with the test: the share of customers who skipped the step is too far from 1 in ' +
+        Math.round(1 / t.share) + ' to be chance, so its figures can&rsquo;t be trusted.';
+    } else if (t.p === null) {
+      verdict = 'Too early to tell: the comparison starts once each group has ' + t.min_each + ' customers (' +
+        a.visits + ' saw the step and ' + b.visits + ' skipped it so far).';
+    } else {
+      var cents = Math.round(t.estimate_cents);
+      var pct   = t.base_cents > 0 ? Math.round(t.estimate_cents / t.base_cents * 100) : 0;
+      var size  = money(Math.abs(cents)) + (pct ? ' (' + (pct > 0 ? '+' : '−') + Math.abs(pct) + '%)' : '');
+      // The star is for the direction the evidence was strongest in; if the
+      // figure has since swung the other way, it isn't an answer.
+      if (cents && isSig(t.p) && Math.sign(cents) === t.direction) {
+        starred = true;
+        verdict = (cents > 0 ? 'The step adds about ' : 'The step costs about ') + size + '* per customer.';
+      } else {
+        verdict = (on ? 'No clear answer yet: ' : 'No clear answer: ') + 'customers who saw the step spent ' +
+          (cents ? 'about ' + size + (cents > 0 ? ' more' : ' less') : 'about the same') + ' each, which could be chance.';
+      }
+    }
+    el.innerHTML = html + '<p class="wx-verdict">' + verdict + '</p>' +
+      '<p class="hint" style="margin:0.6rem 0 0">' + status + '. ' + (on ? '' : 'While it&rsquo;s on, ') + '1 in ' + Math.round(1 / t.share) +
+      ' customers who&rsquo;d see the step skip it, picked at random. Each counts from two hours after they tap Pay; ' +
+      'Spend each counts those who didn&rsquo;t pay as $0. The verdict is fair however often you check.' +
+      (starred ? ' * means p &lt; 0.05.' : '') + '</p>';
   }
 
   function renderTopItems(rows, totalItems, pairs) {
@@ -1631,6 +1887,7 @@ router.get('/', (req, res) => {
   // Orders on rainy days against dry days of the same weekday (-0.3 = 30%
   // fewer), once there's enough to say.
   var rainEffect   = null;
+  var rainSig      = false;   // and whether that's unlikely to be chance
 
   function wxIcon(short) {
     var s = short.toLowerCase();
@@ -1652,18 +1909,20 @@ router.get('/', (req, res) => {
   }
 
   // A change as "+12%" / "−8%", colored, or a dash with nothing to compare.
-  function pctChange(cur, base) {
+  // p: its p-value, for a * when it's unlikely to be chance.
+  function pctChange(cur, base, p) {
     if (!base) return '<span class="chg">—</span>';
     var pct = Math.round((cur / base - 1) * 100);
-    return '<span class="chg' + (pct > 0 ? ' up' : pct < 0 ? ' down' : '') + '">' + (pct > 0 ? '+' : pct < 0 ? '−' : '') + Math.abs(pct) + '%</span>';
+    return '<span class="chg' + (pct > 0 ? ' up' : pct < 0 ? ' down' : '') + '">' + (pct > 0 ? '+' : pct < 0 ? '−' : '') + Math.abs(pct) + '%' +
+      (pct !== 0 ? sigMark(p) : '') + '</span>';
   }
 
-  // "12% fewer orders than <than>", or "about as many orders as <than>"
-  // within 5%.
-  function vs(effect, what, than) {
+  // "12% fewer orders than <than>" (with a * if p says it's unlikely to be
+  // chance), or "about as many orders as <than>" within 5%.
+  function vs(effect, what, than, p) {
     var pct = Math.round(effect * 100);
     return Math.abs(pct) < 5 ? 'about as many ' + what + ' as ' + than
-      : Math.abs(pct) + '% ' + (pct < 0 ? 'fewer ' : 'more ') + what + ' than ' + than;
+      : Math.abs(pct) + '%' + sigMark(p) + ' ' + (pct < 0 ? 'fewer ' : 'more ') + what + ' than ' + than;
   }
 
   // The Store card's line saying where weather comes from.
@@ -1677,6 +1936,7 @@ router.get('/', (req, res) => {
   function renderWeather(w, closed) {
     var set = Boolean(w.location);
     rainEffect = null;
+    rainSig    = false;
     document.getElementById('wxSetupCard').hidden  = set;
     document.getElementById('wxRecentCard').hidden = !set || !w.recent.length;
     document.getElementById('wxStatsCard').hidden  = !set;
@@ -1687,9 +1947,11 @@ router.get('/', (req, res) => {
       : 'Covers the ' + plural(w.rain.dry_days + w.rain.wet_days, closed.any ? 'open day' : 'day') + ' recorded since ' + since + '. ' +
         'Each day is compared with days on the same weekday, so a busy Friday isn’t put down to the weather.';
     renderRecentWeather(w.recent);
+    wxStars = false;
     renderRain(w);
     renderTempBands(w.bands);
     renderWeatherItems(w);
+    document.getElementById('wxSigNote').hidden = !wxStars;
   }
 
   // Takes you to the weather location setting (Device → Store).
@@ -1724,11 +1986,12 @@ router.get('/', (req, res) => {
     }
     if (c.days >= WX_MIN_DAYS && c.expected) {
       rainEffect = c.actual / c.expected - 1;
+      rainSig    = isSig(c.p);
       html = '<ul class="wx-list">' +
           row('🌧️ Rainy days', c.actual / c.days) +
           row('☀️ Dry days', c.expected / c.days) +
         '</ul>' +
-        '<p class="wx-verdict">Rainy days average ' + vs(rainEffect, 'orders', 'dry days of the same weekday') + '.</p>' +
+        '<p class="wx-verdict">Rainy days average ' + vs(rainEffect, 'orders', 'dry days of the same weekday', c.p) + '.</p>' +
         '<p class="wx-sub">From ' + plural(c.days, 'rainy day') + ' and the ' + plural(c.base_days, 'dry day') + ' on the same weekdays.</p>';
     } else {
       html = '<p class="empty">So far ' + plural(r.dry_days, 'dry day') + ' and ' + plural(r.wet_days, 'rainy day') + '. ' +
@@ -1757,13 +2020,13 @@ router.get('/', (req, res) => {
         var g = it[c[0]];
         if (!ready(g)) return;
         var e = g.actual / g.expected - 1;
-        if (Math.abs(e) >= 0.15 && (!top || Math.abs(e) > Math.abs(top.e))) top = { name: it.name, e: e, when: c[1] };
+        if (Math.abs(e) >= 0.15 && (!top || Math.abs(e) > Math.abs(top.e))) top = { name: it.name, e: e, when: c[1], p: g.p };
       });
     });
 
-    function cell(g) { return ready(g) ? pctChange(g.actual, g.expected) : '<span class="chg">—</span>'; }
+    function cell(g) { return ready(g) ? pctChange(g.actual, g.expected, g.p) : '<span class="chg">—</span>'; }
     document.getElementById('wxItems').innerHTML =
-      (top ? '<p class="wx-verdict" style="margin:0 0 0.6rem">' + escapeAttr(top.name) + ' sells ' + Math.round(Math.abs(top.e) * 100) + '% ' +
+      (top ? '<p class="wx-verdict" style="margin:0 0 0.6rem">' + escapeAttr(top.name) + ' sells ' + Math.round(Math.abs(top.e) * 100) + '%' + sigMark(top.p) + ' ' +
         (top.e < 0 ? 'less ' : 'more ') + top.when + '.</p>' : '') +
       '<div class="wx-items head"><span></span><span>Rain</span><span>' + w.warm_from + '°F+</span></div>' +
       rows.map(function(it) {
@@ -1787,15 +2050,15 @@ router.get('/', (req, res) => {
       return {
         value:   ratio[i],
         strong:  i === peak,
-        label:   bandLabel(b),
-        readout: 'H' + bandName(b).slice(1) + ': ' + vs(ratio[i] - 1, 'orders', usual) + ' · ' + plural(b.days, 'day'),
+        label:   bandLabel(b) + (Math.round((ratio[i] - 1) * 100) !== 0 ? sigMark(b.p) : ''),
+        readout: 'H' + bandName(b).slice(1) + ': ' + vs(ratio[i] - 1, 'orders', usual, b.p) + ' · ' + plural(b.days, 'day'),
       };
-    }), 'Busiest with ' + bandName(bands[peak]) + ': ' + vs(ratio[peak] - 1, 'orders', usual));
+    }), 'Busiest with ' + bandName(bands[peak]) + ': ' + vs(ratio[peak] - 1, 'orders', usual, bands[peak].p));
   }
 
   // The next five days on the Weather view, and a line on the restock
   // forecast saying what rain has meant for sales when it's likely on an
-  // open day.
+  // open day (only when that's unlikely to be chance: it's advice).
   function renderWeatherStrip(w, closed) {
     var days = (w.forecast || []).slice(0, 5);
     function shut(d) { return closed.days.indexOf(d.dow) !== -1 || closed.dates.indexOf(d.date) !== -1; }
@@ -1812,7 +2075,7 @@ router.get('/', (req, res) => {
 
     var rainy = days.filter(function(d) { return !shut(d) && d.rain_chance >= 50; });
     var note  = '';
-    if (rainy.length && rainEffect !== null && Math.abs(rainEffect) >= 0.1) {
+    if (rainy.length && rainEffect !== null && rainSig && Math.abs(rainEffect) >= 0.1) {
       var pct = Math.round(Math.abs(rainEffect) * 100);
       note = 'Rain likely ' + rainy.map(function(d) { return d.is_today ? 'today' : DOW_SHORT[d.dow - 1]; }).join(', ') + '. ' +
         'Rainy days have averaged ' + pct + '% ' + (rainEffect < 0 ? 'fewer orders, so stock may last longer' : 'more orders, so stock may run out sooner') +
@@ -2470,11 +2733,12 @@ router.get('/', (req, res) => {
   // the category cache, so a new category shows up here as soon as it's added.
   // The chips wait for both: drawn before the categories had loaded, they'd
   // show no category picked, and a tap would save over the real picks.
-  var suggestSettings  = null;    // { together, categories } as shown, once loaded
+  var suggestSettings  = null;    // { together, categories, holdout } as shown, once loaded
   var savedSuggest     = null;    // as the server last confirmed it
   var savingSuggest    = false;
   var suggestQueued    = false;   // tapped again while a save was under way
   var suggestSaves     = 0;       // saves started, to spot a read from before one
+  var suggestChanged   = {};      // parts tapped since the last save started: sections, holdout
   var categoriesLoaded = false;
   var suggestChips     = document.getElementById('suggestChips');
   var suggestMsg       = document.getElementById('suggestMsg');
@@ -2493,6 +2757,10 @@ router.get('/', (req, res) => {
       return '<button class="chip' + (c.on ? ' active' : '') + '" data-key="' + escapeAttr(c.key) + '" aria-pressed="' + c.on + '">' +
         escapeAttr(c.label) + '</button>';
     }).join('');
+    var holdoutOn = suggestSettings.holdout === true;
+    document.getElementById('holdoutChips').innerHTML =
+      '<button class="chip' + (holdoutOn ? ' active' : '') + '" aria-pressed="' + holdoutOn + '">' +
+        (holdoutOn ? 'On' : 'Off') + '</button>';
     var anyOn = suggestSettings.together || categories.some(suggestingCategory);
     document.getElementById('suggestNote').textContent =
       !anyOn ? 'All off: Pay goes straight to payment.'
@@ -2523,18 +2791,28 @@ router.get('/', (req, res) => {
   }
 
   // Taps made while a save is under way go in one more save once it's done,
-  // rather than being lost.
+  // rather than being lost. Only the parts tapped are sent (the sections, or
+  // the holdout test), so the other stays as saved, even if another device
+  // changed it since this page last refreshed.
   function saveSuggest() {
     if (savingSuggest) { suggestQueued = true; return; }
     savingSuggest = true;
     suggestQueued = false;
     suggestSaves++;
-    api('PATCH', '/admin/settings', { suggestions: suggestSettings }).then(function(d) {
+    var change = {};
+    if (suggestChanged.sections) {
+      change.together   = suggestSettings.together;
+      change.categories = suggestSettings.categories;
+    }
+    if (suggestChanged.holdout) change.holdout = suggestSettings.holdout === true;
+    suggestChanged = {};
+    api('PATCH', '/admin/settings', { suggestions: change }).then(function(d) {
       savedSuggest = d.settings.suggestions;
       if (!suggestQueued) suggestSettings = savedSuggest;
     }).catch(function(err) {
       suggestSettings = savedSuggest;
       suggestQueued   = false;
+      suggestChanged  = {};
       flashMsg(suggestMsg, 'msg err', err.message, 5000);
     }).finally(function() {
       savingSuggest = false;
@@ -2551,11 +2829,25 @@ router.get('/', (req, res) => {
     var next = {
       together:   suggestSettings.together,
       categories: suggestSettings.categories.filter(function(id) { return findCategory(id); }),
+      holdout:    suggestSettings.holdout === true,
     };
     if (key === 'together') next.together = !next.together;
     else if (next.categories.indexOf(key) === -1) next.categories.push(key);
     else next.categories = next.categories.filter(function(id) { return id !== key; });
     suggestSettings = next;
+    suggestChanged.sections = true;
+    renderSuggest();
+    saveSuggest();
+  });
+
+  document.getElementById('holdoutChips').addEventListener('click', function(e) {
+    if (!e.target.closest('.chip') || !suggestSettings || !categoriesLoaded) return;
+    suggestSettings = {
+      together:   suggestSettings.together,
+      categories: suggestSettings.categories.filter(function(id) { return findCategory(id); }),
+      holdout:    suggestSettings.holdout !== true,
+    };
+    suggestChanged.holdout = true;
     renderSuggest();
     saveSuggest();
   });
@@ -2593,6 +2885,7 @@ router.get('/', (req, res) => {
               }).join(', ') + ' from &ldquo;Forgot something?&rdquo;'
             : '. Added nothing from &ldquo;Forgot something?&rdquo;';
         }
+        if (d.held) text += '. Skipped &ldquo;Forgot something?&rdquo; for the holdout test';
         break;
       case 'checkout_cancelled': text = d.test_mode_ended ? 'Test mode ended &#x2014; open test checkout cancelled' : 'Customer went back to edit their cart &#x2014; checkout cancelled'; break;
       case 'checkout_expired':   text = 'Checkout expired unpaid &#x2014; fridge was never unlocked'; break;
@@ -3230,17 +3523,58 @@ router.get('/stats', requireAdmin, async (req, res) => {
   }
 });
 
-// ?range=7 | 30 | all (default 30): days back from today in the store time zone.
+// The longest custom range, in days: long enough for years of history, short
+// enough that the day-by-day comparison stays quick.
+const MAX_INSIGHTS_DAYS = 5 * 366;
+
+// 'YYYY-MM-DD' that's a real date.
+function isDay(s) {
+  return typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) && new Date(`${s}T00:00:00Z`).toISOString().slice(0, 10) === s;
+}
+
+// The Insights range from the query, as { from, to, today } in the store's
+// time zone (see getInsights), or { error }.
+//   ?range=7 | 30 | all (default 30): days back from today.
+//   ?from=YYYY-MM-DD&to=YYYY-MM-DD: those days, both included. to defaults
+//   to today and stops there.
+function insightsRange(query, timezone) {
+  const today = new Intl.DateTimeFormat('en-CA', { timeZone: timezone }).format(new Date());
+  const back  = (n) => { const d = new Date(`${today}T00:00:00Z`); d.setUTCDate(d.getUTCDate() - n); return d.toISOString().slice(0, 10); };
+  if (query.from === undefined && query.to === undefined) {
+    if (query.range === 'all') return { from: null, to: today, today };
+    return { from: back(query.range === '7' ? 6 : 29), to: today, today };
+  }
+  const from = query.from;
+  let to = query.to === undefined ? today : query.to;
+  if (!isDay(from) || !isDay(to)) return { error: 'from and to must be dates, YYYY-MM-DD' };
+  if (to > today) to = today;
+  if (from > to) return { error: 'The range has to start on or before ' + (to === today ? 'today' : 'its end') };
+  if ((Date.parse(to) - Date.parse(from)) / 86400000 >= MAX_INSIGHTS_DAYS) return { error: 'Pick a range of 5 years or less' };
+  return { from, to, today };
+}
+
 router.get('/insights', requireAdmin, async (req, res) => {
-  const days = req.query.range === 'all' ? null : req.query.range === '7' ? 7 : 30;
   try {
     const settings = await getSettings();
+    const range    = insightsRange(req.query, settings.timezone);
+    if (range.error) return res.status(400).json({ error: range.error });
     const closed   = closures(settings);
-    const [insights, weather] = await Promise.all([
-      getInsights(settings.timezone, days, closed),
+    const [insights, weather, suggestions] = await Promise.all([
+      getInsights(settings.timezone, range, closed),
       getWeatherInsights(settings.weather_location, settings.timezone, closed),
+      getSuggestionInsights(settings.timezone, range, null, settings.holdout_since),
     ]);
-    res.json({ ...insights, weather });
+    // enabled: whether the step is on now (any section ticked). holdout_on:
+    // whether the holdout test is, and holdout_since the store-local day it
+    // was last turned on (null if never).
+    const enabled = settings.suggestions.together || settings.suggestions.categories.length > 0;
+    const holdoutSince = settings.holdout_since
+      ? new Intl.DateTimeFormat('en-CA', { timeZone: settings.timezone }).format(new Date(settings.holdout_since))
+      : null;
+    res.json({
+      ...insights, weather,
+      suggestions: { ...suggestions, enabled, holdout_on: settings.suggestions.holdout, holdout_since: holdoutSince },
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -3272,8 +3606,11 @@ router.get('/settings', requireAdmin, async (req, res) => {
 });
 
 // closed_dates is the whole list of closed date ranges, [{ from, to }],
-// replacing the saved one. suggestions is the "Forgot something?" step's
-// { together, categories }, also replaced whole.
+// replacing the saved one. suggestions changes the "Forgot something?"
+// step's { together, categories, holdout }: together and categories as a
+// pair, holdout on its own or with them (see mergeSuggestions). Turning
+// holdout on the first time starts the test (holdout_since); turning it off
+// and on again carries on the same one.
 router.patch('/settings', requireAdmin, async (req, res) => {
   const { timezone, closed_days } = req.body || {};
   let closedDates = req.body && req.body.closed_dates;
@@ -3289,14 +3626,19 @@ router.patch('/settings', requireAdmin, async (req, res) => {
   if (closedDates !== undefined) {
     try { closedDates = normalizeClosedDates(closedDates); } catch (err) { return res.status(400).json({ error: err.message }); }
   }
+  let current = null;
   if (suggestions !== undefined) {
-    try { suggestions = normalizeSuggestions(suggestions); } catch (err) { return res.status(400).json({ error: err.message }); }
+    try { current = await getSettings(); } catch (err) { return res.status(500).json({ error: err.message }); }
+    try { suggestions = mergeSuggestions(current.suggestions, suggestions); } catch (err) { return res.status(400).json({ error: err.message }); }
   }
   try {
     if (timezone !== undefined) await setSetting('timezone', timezone);
     if (closed_days !== undefined) await setSetting('closed_days', [...new Set(closed_days)].sort().join(','));
     if (closedDates !== undefined) await setSetting('closed_dates', JSON.stringify(closedDates));
-    if (suggestions !== undefined) await setSetting('suggestions', JSON.stringify(suggestions));
+    if (suggestions !== undefined) {
+      if (suggestions.holdout && !current.holdout_since) await setSetting('holdout_since', new Date().toISOString());
+      await setSetting('suggestions', JSON.stringify(suggestions));
+    }
     res.json({ settings: await getSettings() });
   } catch (err) {
     res.status(500).json({ error: err.message });
